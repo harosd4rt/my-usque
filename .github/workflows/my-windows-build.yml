@@ -1,0 +1,284 @@
+name: My Usque Windows x64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CMAKE_GENERATOR: Ninja
+  FLUTTER_COMMIT: 84fc5cbb223bc12f83d65b647ff8a56caf779ffd
+  FLUTTER_VERSION: 3.44.7
+
+jobs:
+  windows-x64:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: gitwq35/usque-app
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.10"
+
+      - name: Rename the app to My Usque (separate identity from the original)
+        shell: python
+        run: |
+          import pathlib, re, sys, uuid
+
+          NAME = "My Usque"
+          roots = ["crates", "apps/usque_gui/lib", "apps/usque_gui/windows", "packaging/windows"]
+          files = [p for r in roots for p in pathlib.Path(r).rglob("*")
+                   if p.is_file() and p.suffix in {".rs", ".dart", ".cpp", ".h", ".rc", ".wxs", ".wxl"}]
+          files += [pathlib.Path("tool/build_windows_msi.ps1"), pathlib.Path("tool/verify_windows_msi.ps1")]
+
+          # Installer identity: every GUID of the MSI gets a new, stable value.
+          guid_re = r"[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}"
+          wxs = pathlib.Path("packaging/windows/Usque.wxs").read_text(encoding="utf-8-sig")
+          guids = {g.lower(): str(uuid.uuid5(uuid.NAMESPACE_URL, "my-usque/" + g.lower()))
+                   for g in re.findall(r'(?:UpgradeCode|Guid)="(' + guid_re + r')"', wxs)}
+
+          def new_guid(m):
+              old = m.group(0)
+              new = guids.get(old.lower())
+              if new is None:
+                  return old
+              return new.upper() if old == old.upper() else new
+
+          plain = [
+              ("io.github.georgexie2333", "io.github.gitwq35"),   # pipes, credentials, settings
+              ('"UsqueAgent"', '"MyUsqueAgent"'), ("'UsqueAgent'", "'MyUsqueAgent'"),
+              ('"Usque"', f'"{NAME}"'), ("'Usque'", f"'{NAME}'"),
+              ('"Usque-', '"MyUsq-'),                             # network adapter prefix (same length)
+              ("pathSeparator}Usque'", "pathSeparator}" + NAME + "'"),
+              ('"Usque $', f'"{NAME} $'),
+              ('"Usque Agent"', f'"{NAME} Agent"'),
+              ("Usque Kill Switch", f"{NAME} Kill Switch"),
+              ('L"Usque - "', f'L"{NAME} - "'),
+              ('L"Usque.lnk"', f'L"{NAME}.lnk"'),
+              ("UsqueProxyOwnerV1", "MyUsqueProxyOwnerV1"),
+              ('"Usque.Windows.', '"MyUsque.Windows.'),
+          ]
+          # Path segments such as [LocalAppDataFolder]Usque\config.json or company\Usque.
+          segment = re.compile(r"(?<=[\\\]])Usque(?![\w.-])")
+          registry = re.compile(r"(Software\\+(?:Microsoft\\+Windows\\+CurrentVersion\\+Uninstall\\+)?)Usque(?![\w.])")
+
+          def edit(path, old, new):
+              p = pathlib.Path(path)
+              text = p.read_bytes().decode("utf-8")
+              if old not in text:
+                  sys.exit(f"rebrand: '{old}' not found in {path}")
+              p.write_bytes(text.replace(old, new).encode("utf-8"))
+
+          changed = 0
+          for p in files:
+              raw = p.read_bytes()
+              try:
+                  text = raw.decode("utf-8")
+              except UnicodeDecodeError:
+                  continue
+              before = text
+              for a, b in plain:
+                  text = text.replace(a, b)
+              text = registry.sub(lambda m: m.group(1) + NAME, text)
+              text = segment.sub(NAME, text)
+              text = re.sub(guid_re, new_guid, text)
+              if text != before:
+                  p.write_bytes(text.encode("utf-8"))
+                  changed += 1
+
+          # Firewall (WFP) identifiers must differ, otherwise the two apps touch each other's rules.
+          wfp_re = re.compile(r"0x([0-9a-f]{8})(?=_[0-9a-f]{4}_)")
+          for path in ["crates/usque-agent/src/journal.rs", "crates/usque-agent/src/windows/wfp.rs"]:
+              p = pathlib.Path(path)
+              text, n = wfp_re.subn(lambda m: "0x%08x" % (int(m.group(1), 16) ^ 0x5A5A5A5A),
+                                    p.read_bytes().decode("utf-8"))
+              if not n:
+                  sys.exit(f"rebrand: no WFP keys in {path}")
+              p.write_bytes(text.encode("utf-8"))
+
+          # Different default proxy ports so both apps can listen at once.
+          config = "crates/usque-core/src/config/mod.rs"
+          for host in ["SocketAddr::from(([127, 0, 0, 1], {})),", "SocketAddr::new(Ipv6Addr::LOCALHOST.into(), {}),"]:
+              edit(config, host.format(1080), host.format(1090))
+              edit(config, host.format(8080), host.format(8090))
+          models = "apps/usque_gui/lib/models/app_models.dart"
+          edit(models, "this.socksPort = 1080,", "this.socksPort = 1090,")
+          edit(models, "this.httpPort = 8080,", "this.httpPort = 8090,")
+
+          # A name with a space is stored as "short|long" inside the MSI tables.
+          verify = "tool/verify_windows_msi.ps1"
+          edit(verify, "$installDirectory.DefaultDir ", "($installDirectory.DefaultDir -split '\\|')[-1] ")
+          edit(verify, "$shortcut.Name ", "($shortcut.Name -split '\\|')[-1] ")
+
+          print(f"rebrand: {changed} files changed, {len(guids)} installer GUIDs replaced")
+
+      - name: Install Pillow
+        run: python -m pip install pillow
+
+      - name: Blue theme and icons, no update checks
+        shell: python
+        run: |
+          import pathlib, re, sys
+          from PIL import Image
+
+          APP = pathlib.Path("apps/usque_gui")
+
+          def patch(path, old, new, count=1, regex=False):
+              p = pathlib.Path(path)
+              text = p.read_bytes().decode("utf-8").replace("\r\n", "\n")
+              pattern = old if regex else re.escape(old)
+              repl = new if regex else (lambda m: new)
+              text, n = re.subn(pattern, repl, text, flags=re.S)
+              if n < 1 or (count and n != count):
+                  sys.exit(f"customize: expected {count} match(es) of {old!r} in {path}, got {n}")
+              p.write_bytes(text.encode("utf-8"))
+
+          # 1) No update checks at all, and no update controls in Settings.
+          controller = APP / "lib/state/app_controller.dart"
+          patch(controller, r"(Future<void> _checkForUpdates\(\{\s*required bool manual,\s*required bool silent,\s*\}\) async \{\n)",
+                r"\1    return; // My Usque: update checks are disabled.\n", regex=True)
+          patch(APP / "lib/screens/settings_screen.dart",
+                r"[ \t]*ContentSection\(\s*padding: RowInsets\.tile\.copyWith\(bottom: 12\),\s*children: <Widget>\[\s*"
+                r"SwitchListTile\((?:(?!ContentSection).)*?_UpdateActions\(controller: controller\),\s*\],\s*\),\n",
+                "", regex=True)
+
+          # 2) Orange -> fairly dark blue (the black background stays).
+          colors = {
+              "C2500C": "1E4E8C", "FFA45C": "3A74C0", "FFE7D6": "D9E6F7", "5C2200": "0B2A52",
+              "441800": "FFFFFF", "6B2C00": "17365F", "FFDBC4": "D6E5FF", "FFB783": "8FB6EA",
+              "FFEDDD": "E3EDFA", "2A1A0E": "0F1B2E", "7A5A3C": "44597A", "D9C3AC": "ACBFD9",
+              "3B2712": "12233B", "F3E8DC": "DCE6F3", "2E241A": "1A222E", "1C120A": "0A111C",
+              "FFF3E8": "E8F0FB",
+          }
+          for path in [APP / "lib/core/usque_theme.dart", APP / "lib/screens/onboarding_screen.dart",
+                       pathlib.Path("packaging/windows/setup/tokens.json")]:
+              text = path.read_bytes().decode("utf-8")
+              for old, new in colors.items():
+                  text = re.sub(r"(0xFF|#)" + old, lambda m: m.group(1) + new, text)
+              path.write_bytes(text.encode("utf-8"))
+
+          # 3) Icons: keep the shape, change orange to the same blue.
+          OLD_FILL, OLD_LINE = (194, 80, 12), (245, 244, 241)
+          NEW_FILL, NEW_LINE = (30, 78, 140), (245, 244, 241)
+          delta = [l - f for l, f in zip(OLD_LINE, OLD_FILL)]
+          norm = sum(d * d for d in delta)
+
+          def recolor(image):
+              image = image.convert("RGBA")
+              out = []
+              for r, g, b, a in image.getdata():
+                  t = sum((c - f) * d for c, f, d in zip((r, g, b), OLD_FILL, delta)) / norm
+                  t = min(1.0, max(0.0, t))
+                  out.append(tuple(round(f + (l - f) * t) for f, l in zip(NEW_FILL, NEW_LINE)) + (a,))
+              image.putdata(out)
+              return image
+
+          light = APP / "assets/branding/usque-ui-icon.png"
+          icon = recolor(Image.open(light))
+          icon.save(light)
+          icon.save(APP / "assets/branding/usque-ui-icon-dark.png")
+
+          master = recolor(Image.open("assets/branding/usque-app-icon.png"))
+          master.save("assets/branding/usque-app-icon.png")
+          sizes = [(s, s) for s in (16, 20, 24, 32, 40, 48, 64, 128, 256)]
+          for ico in ["assets/branding/usque-app-icon.ico", APP / "windows/runner/resources/app_icon.ico"]:
+              master.save(ico, format="ICO", sizes=sizes)
+
+          print("customize: updates disabled, theme and icons are blue")
+
+      - name: Install Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Flutter
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $flutter = Join-Path $env:RUNNER_TEMP "flutter"
+          git init $flutter
+          git -C $flutter remote add origin https://github.com/flutter/flutter.git
+          git -C $flutter fetch --depth 1 origin "refs/tags/$($env:FLUTTER_VERSION):refs/tags/$($env:FLUTTER_VERSION)"
+          git -C $flutter checkout --detach "refs/tags/$($env:FLUTTER_VERSION)"
+          if ((git -C $flutter rev-parse HEAD) -ne $env:FLUTTER_COMMIT) { throw "Flutter revision mismatch." }
+          (Join-Path $flutter "bin") | Out-File -FilePath $env:GITHUB_PATH -Append
+          "USQUE_FLUTTER_ROOT=$flutter" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Install Rust and native tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          rustup toolchain install 1.97.1 --profile minimal
+          rustup default 1.97.1
+          rustup target add x86_64-pc-windows-msvc
+          $sdk = if ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } else { $env:ANDROID_HOME }
+          & (Join-Path $sdk "cmdline-tools\latest\bin\sdkmanager.bat") "ndk;29.0.14206865" "cmake;3.22.1"
+          $escape = { param([string]$v) $v.Replace("\", "\\").Replace(":", "\:") }
+          Set-Content apps/usque_gui/android/local.properties @(
+            "sdk.dir=$(& $escape $sdk)"
+            "flutter.sdk=$(& $escape $env:USQUE_FLUTTER_ROOT)"
+          ) -Encoding utf8NoBOM
+
+      - name: Build Rust engine and agent
+        shell: pwsh
+        run: ./tool/build_windows_rust_release.ps1 -Variant x64-v2
+
+      # Use the upstream patched Flutter engine if it is still downloadable.
+      # Otherwise fall back to the standard Flutter engine.
+      - name: Try to restore patched Flutter engine
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "engine-package"
+          $text = python tool/flutter_windows_engine_package.py restore --architecture x64 --destination $dir
+          if ($LASTEXITCODE -ne 0) { throw "Engine restore failed." }
+          if (($text -join "`n" | ConvertFrom-Json).restored) {
+            "USQUE_FLUTTER_ENGINE_ROOT=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append
+            Write-Output "Patched engine restored."
+          } else {
+            Write-Output "::warning::Patched engine not available, using the standard engine."
+          }
+
+      - name: Build Flutter app
+        working-directory: apps/usque_gui
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $engineArgs = @()
+          if ($env:USQUE_FLUTTER_ENGINE_ROOT) {
+            $src = Join-Path $env:USQUE_FLUTTER_ENGINE_ROOT "flutter/engine/src"
+            $name = (Get-Content ../../tool/flutter_windows_engine_manifest.json -Raw | ConvertFrom-Json).architectures.x64
+            $engineArgs = @("--local-engine-src-path=$src", "--local-engine=$name", "--local-engine-host=$name")
+          }
+          flutter config --enable-windows-desktop
+          flutter --suppress-analytics @engineArgs pub get --enforce-lockfile
+          if ($LASTEXITCODE -ne 0) { throw "pub get failed." }
+          & ../../tool/prepare_windows_plugin_junctions.ps1 -FlutterProject .
+          flutter --suppress-analytics @engineArgs build windows --release --no-pub
+          if ($LASTEXITCODE -ne 0) { throw "Flutter build failed." }
+
+      - name: Package, self-sign and create installer
+        shell: pwsh
+        run: ./tool/build_windows_local_validation.ps1 -Variant x64-v2 -Version 0.4.0 -BuildLabel my-usque
+
+      - name: Upload installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: my-usque-windows-x64-installer
+          path: dist/windows/*.msi
+          if-no-files-found: error
+          retention-days: 30
