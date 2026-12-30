@@ -1,0 +1,1018 @@
+diff --git a/apps/usque_gui/lib/models/app_models.dart b/apps/usque_gui/lib/models/app_models.dart
+index 40e7766..10c3df7 100644
+--- aa/apps/usque_gui/lib/models/app_models.dart
++++ b/apps/usque_gui/lib/models/app_models.dart
+@@ -1290,6 +1290,7 @@ class UsqueProfile {
+     this.warpDns = const WarpDnsSettings(),
+     this.vpnGate = const VpnGateSettings(),
+     this.chainExit,
++    this.upstreamProxy,
+     this.exitRegion,
+   });
+ 
+@@ -1339,6 +1340,7 @@ class UsqueProfile {
+   final WarpDnsSettings warpDns;
+   final VpnGateSettings vpnGate;
+   final ChainExitSettings? chainExit;
++  final ChainExitSettings? upstreamProxy;
+   final ExitRegionSettings? exitRegion;
+   bool get regionEnabled => exitRegion?.enabled == true;
+   bool get chainEnabled => chainExit?.enabled ?? vpnGate.enabled;
+@@ -1442,6 +1444,8 @@ class UsqueProfile {
+     VpnGateSettings? vpnGate,
+     ChainExitSettings? chainExit,
+     bool clearChainExit = false,
++    ChainExitSettings? upstreamProxy,
++    bool clearUpstreamProxy = false,
+     ExitRegionSettings? exitRegion,
+     bool clearExitRegion = false,
+   }) {
+@@ -1491,6 +1495,7 @@ class UsqueProfile {
+       warpDns: warpDns ?? this.warpDns,
+       vpnGate: vpnGate ?? this.vpnGate,
+       chainExit: clearChainExit ? null : chainExit ?? this.chainExit,
++      upstreamProxy: clearUpstreamProxy ? null : upstreamProxy ?? this.upstreamProxy,
+       exitRegion: clearExitRegion ? null : exitRegion ?? this.exitRegion,
+     );
+   }
+@@ -1504,6 +1509,7 @@ class UsqueProfile {
+       'data_plane': dataPlane.wireName,
+       'vpn_gate': vpnGate.toMap(),
+       if (chainExit != null) 'chain_exit': chainExit!.toMap(),
++      if (upstreamProxy != null) 'upstream_proxy': upstreamProxy!.toMap(),
+       if (exitRegion != null) 'exit_region': exitRegion!.toMap(),
+       'congestion_control': congestionControl.name,
+       if (privateNetwork.isNotEmpty) 'private_network': privateNetwork,
+@@ -1594,6 +1600,9 @@ class UsqueProfile {
+       chainExit: map['chain_exit'] is Map
+           ? ChainExitSettings.fromMap(map['chain_exit'] as Map)
+           : null,
++      upstreamProxy: map['upstream_proxy'] is Map
++          ? ChainExitSettings.fromMap(map['upstream_proxy'] as Map)
++          : null,
+       vpnGate: map['vpn_gate'] is Map
+           ? VpnGateSettings.fromMap(map['vpn_gate'] as Map)
+           : const VpnGateSettings(),
+diff --git a/apps/usque_gui/lib/models/network_settings.dart b/apps/usque_gui/lib/models/network_settings.dart
+index de48ce5..85f402b 100644
+--- aa/apps/usque_gui/lib/models/network_settings.dart
++++ b/apps/usque_gui/lib/models/network_settings.dart
+@@ -134,6 +134,7 @@ Map<String, Object?> _fields(UsqueProfile p) => {
+   'data_plane': p.dataPlane,
+   'vpn_gate': p.vpnGate,
+   'chain_exit': p.chainExit,
++  'upstream_proxy': p.upstreamProxy,
+   'exit_region': p.exitRegion,
+   'congestion_control': p.congestionControl,
+   'private_network': p.privateNetwork,
+diff --git a/apps/usque_gui/lib/screens/chain_proxy_screen.dart b/apps/usque_gui/lib/screens/chain_proxy_screen.dart
+index c7235f9..db93c6f 100644
+--- aa/apps/usque_gui/lib/screens/chain_proxy_screen.dart
++++ b/apps/usque_gui/lib/screens/chain_proxy_screen.dart
+@@ -1220,6 +1220,48 @@ class _CustomChainEditorState extends State<_CustomChainEditor> {
+                 ],
+               ),
+             ),
++          if (widget.source.isProxy && _supported && !_sceneDraft)
++            SliverToBoxAdapter(
++              child: Padding(
++                padding: const EdgeInsets.only(top: 24),
++                child: ContentSection(
++                  title: 'Upstream proxy',
++                  gap: 12,
++                  children: [
++                    const Text(
++                      'When enabled, WARP is bypassed: you -> this proxy -> '
++                      'Proton / VPN Gate. SOCKS5 supports UDP; HTTP is TCP-only.',
++                    ),
++                    for (final profile in profiles)
++                      SwitchListTile(
++                        title: Text(profile.name),
++                        subtitle: Text(profile.transportLabel),
++                        value:
++                            _app.activeProfile.upstreamProxy?.enabled == true &&
++                            _app.activeProfile.upstreamProxy?.profileId ==
++                                profile.id,
++                        onChanged: _saving
++                            ? null
++                            : (value) async {
++                                final next = _app.activeProfile.copyWith(
++                                  upstreamProxy: ChainExitSettings(
++                                    enabled: value,
++                                    source: widget.source,
++                                    profileId: profile.id,
++                                    revision: profile.revision,
++                                  ),
++                                );
++                                await _app.saveNetwork(
++                                  next,
++                                  changedFields: const ['upstream_proxy'],
++                                );
++                                if (mounted) setState(() {});
++                              },
++                      ),
++                  ],
++                ),
++              ),
++            ),
+           if (widget.source == ChainSource.warpWireguard && _supported)
+             SliverToBoxAdapter(
+               child: Padding(
+diff --git a/crates/usque-core/src/chain_exit/mod.rs b/crates/usque-core/src/chain_exit/mod.rs
+index 752dcf3..f910649 100644
+--- aa/crates/usque-core/src/chain_exit/mod.rs
++++ b/crates/usque-core/src/chain_exit/mod.rs
+@@ -604,3 +604,22 @@ pub fn prepare_selection(
+     }
+     Ok(Some((server, prepared)))
+ }
++
++/// Load the selected upstream SOCKS5/HTTP proxy profile, if enabled.
++pub fn prepare_upstream(
++    parent: &std::path::Path,
++    profile: &crate::Profile,
++    cipher: &dyn store::ProfileCipher,
++) -> Result<Option<crate::vpngate::PreparedProfile>, ImportError> {
++    let Some(up) = profile.upstream_proxy.as_ref().filter(|s| s.enabled) else {
++        return Ok(None);
++    };
++    if !up.source.is_proxy() {
++        return Err(ImportError::new(0, "upstream_proxy", "proxy_required"));
++    }
++    let (summary, parsed, secrets) = store::ChainProfileStore::new(parent, cipher).load(up)?;
++    if !matches!(parsed, ValidatedProfile::Proxy(_)) {
++        return Err(ImportError::new(0, "upstream_proxy", "proxy_required"));
++    }
++    Ok(Some(crate::vpngate::PreparedProfile::imported(summary, parsed, secrets)))
++}
+diff --git a/crates/usque-core/src/config/mod.rs b/crates/usque-core/src/config/mod.rs
+index f27d7ec..e760c9b 100644
+--- aa/crates/usque-core/src/config/mod.rs
++++ b/crates/usque-core/src/config/mod.rs
+@@ -700,6 +700,10 @@ pub struct Profile {
+     pub vpn_gate: crate::vpngate::VpnGateSettings,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub chain_exit: Option<crate::chain_exit::ChainExitSettings>,
++    /// Upstream SOCKS5/HTTP proxy profile (reuses chain proxy profiles).
++    /// When enabled, WARP is bypassed: user -> upstream -> chain exit.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub upstream_proxy: Option<crate::chain_exit::ChainExitSettings>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub exit_region: Option<Box<crate::exit_region::ExitRegionSettings>>,
+ }
+@@ -738,6 +742,7 @@ impl Default for Profile {
+             direct_dns: DirectDnsSettings::default(),
+             vpn_gate: crate::vpngate::VpnGateSettings::default(),
+             chain_exit: None,
++            upstream_proxy: None,
+             exit_region: None,
+         };
+         profile.canonicalize_mode();
+@@ -768,6 +773,9 @@ impl Profile {
+             .as_ref()
+             .map_or(self.vpn_gate.enabled, |s| s.enabled)
+     }
++    pub fn upstream_enabled(&self) -> bool {
++        self.upstream_proxy.as_ref().is_some_and(|s| s.enabled && s.source.is_proxy())
++    }
+     pub fn custom_chain(&self) -> Option<&crate::chain_exit::ChainExitSettings> {
+         self.chain_exit
+             .as_ref()
+@@ -856,6 +864,12 @@ impl Profile {
+                 .map_err(|_| ConfigError::InvalidVpnGateSelection)?;
+         }
+ 
++        if let Some(up) = &self.upstream_proxy {
++            up.validate().map_err(|_| ConfigError::InvalidVpnGateSelection)?;
++            if !up.source.is_proxy() || up.proton_server_id.is_some() {
++                return Err(ConfigError::InvalidVpnGateSelection);
++            }
++        }
+         if !(1280..=9000).contains(&self.mtu) {
+             return Err(ConfigError::InvalidMtu(self.mtu));
+         }
+diff --git a/crates/usque-core/src/config/network.rs b/crates/usque-core/src/config/network.rs
+index 07714f1..45a7008 100644
+--- aa/crates/usque-core/src/config/network.rs
++++ b/crates/usque-core/src/config/network.rs
+@@ -87,6 +87,8 @@ pub struct SharedNetworkSettings {
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub chain_exit: Option<crate::chain_exit::ChainExitSettings>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub upstream_proxy: Option<crate::chain_exit::ChainExitSettings>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub exit_region: Option<Box<crate::exit_region::ExitRegionSettings>>,
+ }
+ 
+@@ -132,6 +134,7 @@ impl SharedNetworkSettings {
+             direct_dns: profile.direct_dns.clone(),
+             vpn_gate: profile.vpn_gate.clone(),
+             chain_exit: profile.chain_exit.clone(),
++            upstream_proxy: profile.upstream_proxy.clone(),
+             exit_region: profile.exit_region.clone(),
+         }
+     }
+@@ -193,6 +196,7 @@ impl SharedNetworkSettings {
+             direct_dns: self.direct_dns.clone(),
+             vpn_gate: self.vpn_gate.clone(),
+             chain_exit: self.chain_exit.clone(),
++            upstream_proxy: self.upstream_proxy.clone(),
+             exit_region: self.exit_region.clone(),
+         };
+         profile.canonicalize_mode();
+diff --git a/crates/usque-core/src/network_settings.rs b/crates/usque-core/src/network_settings.rs
+index bdaf0fd..29808e4 100644
+--- aa/crates/usque-core/src/network_settings.rs
++++ b/crates/usque-core/src/network_settings.rs
+@@ -49,6 +49,7 @@ macro_rules! network_fields {
+             "direct_dns" => direct_dns,
+             "vpn_gate" => vpn_gate,
+             "chain_exit" => chain_exit,
++            "upstream_proxy" => upstream_proxy,
+             "exit_region" => exit_region,
+             "proxy.socks5_listeners" => proxy.socks5_listeners,
+             "proxy.http_listeners" => proxy.http_listeners,
+diff --git a/crates/usque-core/src/scenarios.rs b/crates/usque-core/src/scenarios.rs
+index 5044203..87acc50 100644
+--- aa/crates/usque-core/src/scenarios.rs
++++ b/crates/usque-core/src/scenarios.rs
+@@ -774,6 +774,7 @@ pub fn managed_changed_fields(
+         "ip_policy",
+         "vpn_gate",
+         "chain_exit",
++        "upstream_proxy",
+         "exit_region",
+     ];
+     let mut changed = config
+diff --git a/crates/usque-engine/examples/chain_speedtest_probe.rs b/crates/usque-engine/examples/chain_speedtest_probe.rs
+index 8787a8f..9a7bc39 100644
+--- aa/crates/usque-engine/examples/chain_speedtest_probe.rs
++++ b/crates/usque-engine/examples/chain_speedtest_probe.rs
+@@ -329,6 +329,7 @@ mod windows_probe {
+                 cancellation: cancel.clone(),
+                 deadline: Some(tokio::time::Instant::now() + Duration::from_secs(120)),
+                 region: None,
++            upstream: None,
+             },
+         )
+         .await?;
+diff --git a/crates/usque-engine/src/chain_dns_live_tests.rs b/crates/usque-engine/src/chain_dns_live_tests.rs
+index 1ab31db..0abb3a6 100644
+--- aa/crates/usque-engine/src/chain_dns_live_tests.rs
++++ b/crates/usque-engine/src/chain_dns_live_tests.rs
+@@ -336,6 +336,7 @@ async fn live_wireguard_dns_through_loopback_socks_without_tun() {
+             cancellation: cancel.clone(),
+             deadline: Some(tokio::time::Instant::now() + Duration::from_secs(120)),
+             region: None,
++            upstream: None,
+         },
+     )
+     .await;
+diff --git a/crates/usque-engine/src/lib.rs b/crates/usque-engine/src/lib.rs
+index 867ed9e..9d25d4f 100644
+--- aa/crates/usque-engine/src/lib.rs
++++ b/crates/usque-engine/src/lib.rs
+@@ -3144,6 +3144,7 @@ impl ControlService {
+         let ads_rule_revision = geo_policy.ads_revision().unwrap_or_default().to_owned();
+         let ads_unavailable = profile.routing.ads_enabled && geo_policy.ads_revision().is_none();
+         let selected_gate = self.prepare_gate_selection(&profile)?;
++        let upstream = self.prepare_upstream(&profile)?;
+         let identity = self.bind_region_identity(identity, &profile)?;
+         if !profile.geo_direct_countries.is_empty() && !geo_policy.is_enabled() {
+             let error = ControlServiceError::GeoRules(
+@@ -3232,6 +3233,7 @@ impl ControlService {
+                         cancellation: startup_cancel.clone(),
+                         deadline: Some(connection_deadline),
+                         region: Some(region),
++                        upstream: upstream.clone(),
+                     },
+                     &self.windows_device,
+                 ))
+@@ -3278,6 +3280,7 @@ impl ControlService {
+                         cancellation: startup_cancel.clone(),
+                         deadline: Some(connection_deadline),
+                         region: Some(region),
++                        upstream: upstream.clone(),
+                     },
+                     cipher,
+                     startup_attempt.clone(),
+@@ -3342,6 +3345,7 @@ impl ControlService {
+                                 cancellation: startup_cancel.clone(),
+                                 deadline: Some(connection_deadline),
+                                 region: Some(region),
++                        upstream: upstream.clone(),
+                             },
+                             telemetry: telemetry.clone(),
+                         },
+@@ -3418,6 +3422,7 @@ impl ControlService {
+                     cancellation: startup_cancel.clone(),
+                     deadline: Some(connection_deadline),
+                     region: Some(region),
++                        upstream: upstream.clone(),
+                 },
+             ))
+             .await
+@@ -6886,6 +6891,7 @@ fn profile_from_proto(source: v1::Profile) -> Result<Profile, ControlServiceErro
+             .chain_exit
+             .map(chain_exit::settings_from_proto)
+             .transpose()?,
++        upstream_proxy: None,
+         id: parse_profile_id(&source.id)?,
+         data_plane: data_plane::from_proto(source.data_plane)?,
+         name: source.name,
+diff --git a/crates/usque-engine/src/protected_chain.rs b/crates/usque-engine/src/protected_chain.rs
+index 376958d..576155a 100644
+--- aa/crates/usque-engine/src/protected_chain.rs
++++ b/crates/usque-engine/src/protected_chain.rs
+@@ -262,6 +262,7 @@ impl ControlService {
+             status: Some(self.gate_status.clone()),
+             cancellation: cancellation.clone(),
+             region: Some(self.begin_region_observation()),
++            upstream: None,
+             deadline: Some(
+                 tokio::time::Instant::now() + usque_core::endpoint_connection_budget(target),
+             ),
+diff --git a/crates/usque-engine/src/vpngate.rs b/crates/usque-engine/src/vpngate.rs
+index a8c6ea1..9cee18a 100644
+--- aa/crates/usque-engine/src/vpngate.rs
++++ b/crates/usque-engine/src/vpngate.rs
+@@ -907,6 +907,25 @@ impl ControlService {
+         Ok(self.prepare_gate_node(profile)?.map(Into::into))
+     }
+ 
++    pub(crate) fn prepare_upstream(
++        &self,
++        profile: &usque_core::Profile,
++    ) -> Result<Option<PreparedProfile>, ControlServiceError> {
++        if !profile.upstream_enabled() {
++            return Ok(None);
++        }
++        usque_core::chain_exit::prepare_upstream(
++            &self.profile_dir,
++            profile,
++            self.chain_cipher.as_deref().ok_or(
++                ControlServiceError::FeatureUnavailable(
++                    "chain credential storage is unavailable",
++                ),
++            )?,
++        )
++        .map_err(ControlServiceError::configuration)
++    }
++
+     /// One exit with its configuration and credentials.
+     pub(crate) fn prepare_gate_node(
+         &self,
+diff --git a/crates/usque-engine/src/vpngate_connection_tests.rs b/crates/usque-engine/src/vpngate_connection_tests.rs
+index a9a0748..325f5b1 100644
+--- aa/crates/usque-engine/src/vpngate_connection_tests.rs
++++ b/crates/usque-engine/src/vpngate_connection_tests.rs
+@@ -814,6 +814,7 @@ async fn live_saved_vpngate_handshake_without_tun() {
+             cancellation,
+             deadline: None,
+             region: None,
++            upstream: None,
+         },
+     )
+     .await
+diff --git a/crates/usque-transport/src/data_plane.rs b/crates/usque-transport/src/data_plane.rs
+index 41cffcc..5e1dcb0 100644
+--- aa/crates/usque-transport/src/data_plane.rs
++++ b/crates/usque-transport/src/data_plane.rs
+@@ -36,6 +36,9 @@ pub struct DataPlaneRuntime {
+     pending_frontends: Option<Profile>,
+     activation_deadline: Option<Instant>,
+     prebound_frontends: Option<crate::masque_runtime::PendingFrontends>,
++    upstream_network: Option<crate::InternalNetwork>,
++    upstream_driver: Option<Arc<crate::proxy_exit::ProxyDialer>>,
++    upstream_http: bool,
+ }
+ 
+ /// A validated application-rule replacement. Preparing never changes live
+@@ -60,6 +63,8 @@ pub struct VpnGateStart {
+     /// Receives WARP exit region progress for this connection, from its first
+     /// round through later recovery rounds.
+     pub region: Option<crate::RegionSink>,
++    /// Prepared upstream SOCKS5/HTTP proxy; when set WARP is bypassed.
++    pub upstream: Option<PreparedProfile>,
+ }
+ pub type ChainExitStart = VpnGateStart;
+ struct StartupContext {
+@@ -82,6 +87,13 @@ struct GateRuntime {
+ enum RuntimeInner {
+     ConnectIp(Box<MasqueRuntime>),
+     L4(Box<L4Runtime>),
++    /// WARP bypassed for upstream-proxy mode; only policy/protector remain.
++    Disabled {
++        policy: Arc<GeoDirectPolicy>,
++        protector: Arc<dyn SocketProtector>,
++        cancellation: CancellationToken,
++        monitor: ManagedTunnelMonitor,
++    },
+ }
+ 
+ enum ExitDriver {
+@@ -277,6 +289,7 @@ impl DataPlaneRuntime {
+             match &self.inner {
+                 RuntimeInner::ConnectIp(r) => r.ads_policy(),
+                 RuntimeInner::L4(r) => r.ads_policy(),
++                RuntimeInner::Disabled { policy, .. } => policy,
+             }
+         }
+     }
+@@ -382,6 +395,7 @@ impl DataPlaneRuntime {
+             match &self.inner {
+                 RuntimeInner::ConnectIp(runtime) => runtime.update_traffic_policy(disable_quic),
+                 RuntimeInner::L4(runtime) => runtime.update_traffic_policy(disable_quic),
++                RuntimeInner::Disabled { .. } => {}
+             }
+         }
+     }
+@@ -451,6 +465,9 @@ impl DataPlaneRuntime {
+             pending_frontends: None,
+             activation_deadline: None,
+             prebound_frontends: None,
++            upstream_network: None,
++            upstream_driver: None,
++            upstream_http: false,
+         })
+     }
+ 
+@@ -528,6 +545,7 @@ impl DataPlaneRuntime {
+             cancellation,
+             deadline,
+             region,
++            upstream,
+         } = gate;
+         if continuous {
+             telemetry.enable_continuous_connection();
+@@ -577,19 +595,102 @@ impl DataPlaneRuntime {
+         underlay_profile.frontends.http = false;
+         underlay_profile.proxy.system_proxy = false;
+         underlay_profile.canonicalize_mode();
+-        let mut runtime = Self::start_cancellable(
+-            &underlay_profile,
+-            identity,
+-            protector.clone(),
+-            refresher,
+-            policy.clone(),
+-            StartupContext {
+-                telemetry,
+-                cancellation: cancellation.clone(),
+-                deadline: (!continuous).then_some(underlay_deadline),
+-            },
+-        )
+-        .await
++        let mut runtime = if profile.upstream_enabled() {
++            // WARP steps aside: physical -> upstream proxy -> chain exit.
++            let upstream = upstream
++                .ok_or(TransportError::VpnGate(GateFailure::Configuration))?;
++            let Some(usque_core::chain_exit::ValidatedProfile::Proxy(up_config)) =
++                upstream.custom.as_deref()
++            else {
++                return Err(TransportError::VpnGate(GateFailure::Configuration));
++            };
++            let upstream_http =
++                up_config.protocol == usque_core::chain_exit::ChainProtocol::HttpConnect;
++            let physical = crate::exit_region::direct::upstream_physical_network(
++                profile,
++                &upstream,
++                protector.clone(),
++                cancellation.clone(),
++            )?;
++            let budget = Arc::new(crate::l4::BufferBudget::new(
++                crate::l4::Limits::platform().buffers,
++                Arc::new(crate::l4::L4Metrics::default()),
++                Arc::new(tokio::sync::Notify::new()),
++            ));
++            let counters = Arc::new(crate::netstack::TrafficCounters::default());
++            let driver = crate::proxy_exit::ProxyDialer::prepare(
++                &upstream,
++                physical,
++                None,
++                cancellation.clone(),
++                budget,
++                counters,
++            )
++            .map_err(|_| TransportError::VpnGate(GateFailure::Transport))?;
++            driver.admitted.store(true, std::sync::atomic::Ordering::Release);
++            driver.verified.store(true, std::sync::atomic::Ordering::Release);
++            let (health_tx, health_rx) = watch::channel(RuntimeHealth::Connected {
++                path: RuntimePath {
++                    transport: usque_core::Transport::Http3,
++                    endpoint_family: usque_core::AddressFamily::Ipv4,
++                    ipv4_available: true,
++                    ipv6_available: true,
++                },
++                reconnect_count: 0,
++            });
++            std::mem::forget(health_tx);
++            let udp_factory: Option<Arc<dyn crate::proxy_udp::UdpFactory>> =
++                (!upstream_http).then(|| {
++                    Arc::new(crate::proxy_udp::SocksFactory(driver.clone()))
++                        as Arc<dyn crate::proxy_udp::UdpFactory>
++                });
++            let network = crate::InternalNetwork::for_upstream(
++                driver.clone(),
++                udp_factory,
++                health_rx.clone(),
++                cancellation.clone(),
++            );
++            Ok(Self {
++                endpoint_pool: identity.endpoint_pool(),
++                endpoint_preset_tier: identity.endpoint_preset_tier().ok(),
++                inner: RuntimeInner::Disabled {
++                    policy: policy.clone(),
++                    protector: protector.clone(),
++                    cancellation: cancellation.clone(),
++                    monitor: ManagedTunnelMonitor::detached(health_rx),
++                },
++                gate: None,
++                warp_network: FinalNetworkParameters {
++                    ipv4: Some(identity.assigned_ipv4),
++                    ipv6: Some(identity.assigned_ipv6),
++                    mtu: profile.mtu,
++                    dns_servers: profile.dns_servers.clone(),
++                },
++                final_blocked: false,
++                stopped: false,
++                transition_status: GateStatus::default(),
++                pending_frontends: None,
++                activation_deadline: None,
++                prebound_frontends: None,
++                upstream_network: Some(network),
++                upstream_driver: Some(driver),
++                upstream_http,
++            })
++        } else {
++            Self::start_cancellable(
++                &underlay_profile,
++                identity,
++                protector.clone(),
++                refresher,
++                policy.clone(),
++                StartupContext {
++                    telemetry,
++                    cancellation: cancellation.clone(),
++                    deadline: (!continuous).then_some(underlay_deadline),
++                },
++            )
++            .await
++        }
+         .inspect_err(|error| {
+             if !cancellation.is_cancelled() {
+                 let source = match error {
+@@ -625,6 +726,7 @@ impl DataPlaneRuntime {
+             let services = match &runtime.inner {
+                 RuntimeInner::ConnectIp(inner) => inner.proxy_services(&pending_profile),
+                 RuntimeInner::L4(inner) => inner.proxy_services(),
++                RuntimeInner::Disabled { .. } => unreachable!("no prebound frontends upstream"),
+             };
+             runtime.prebound_frontends = Some(
+                 crate::masque_runtime::PendingFrontends::start(&pending_profile, services)
+@@ -669,6 +771,7 @@ impl DataPlaneRuntime {
+                         cancellation: cancellation.clone(),
+                         deadline: Some(deadline),
+                         region: None,
++                        upstream: None,
+                     },
+                 )
+                 .await
+@@ -755,6 +858,7 @@ impl DataPlaneRuntime {
+             cancellation,
+             deadline,
+             region: _,
++            upstream: _,
+         } = gate;
+         let connection_deadline =
+             deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(180));
+@@ -815,6 +919,11 @@ impl DataPlaneRuntime {
+                 crate::vpngate::node_progress(s, &health, GateStage::ConnectingServer)
+             });
+         }
++        if self.upstream_http && prepared.protocol.requires_udp() {
++            // HTTP CONNECT upstream is TCP-only; Proton/WireGuard/OpenVPN-UDP
++            // need SOCKS5 with UDP. Fail clearly instead of hanging.
++            return Err(TransportError::VpnGate(GateFailure::Configuration));
++        }
+         let warp = self.warp_internal_network();
+         let telemetry = self.underlay_monitor().network_quality_telemetry();
+         if let Some(usque_core::chain_exit::ValidatedProfile::Proxy(config)) =
+@@ -1071,6 +1180,7 @@ impl DataPlaneRuntime {
+         let protector = match &self.inner {
+             RuntimeInner::ConnectIp(runtime) => runtime.diagnostic_dns_context().0,
+             RuntimeInner::L4(runtime) => runtime.diagnostic_dns_context().0,
++            RuntimeInner::Disabled { protector, .. } => protector.clone(),
+         };
+         if let Some(gate) = &mut self.gate {
+             gate.frontend.shutdown().await;
+@@ -1081,6 +1191,7 @@ impl DataPlaneRuntime {
+         match &mut self.inner {
+             RuntimeInner::ConnectIp(runtime) => runtime.suspend_frontends().await,
+             RuntimeInner::L4(runtime) => runtime.suspend_frontends().await,
++            RuntimeInner::Disabled { .. } => {}
+         }
+         self.transition_status = GateSelection::pending_status(selected.as_ref());
+         let health = self.underlay_monitor().health();
+@@ -1105,6 +1216,7 @@ impl DataPlaneRuntime {
+                             cancellation: cancellation.clone(),
+                             deadline: self.activation_deadline,
+                             region: None,
++                            upstream: None,
+                         },
+                     ))
+                     .await
+@@ -1116,7 +1228,7 @@ impl DataPlaneRuntime {
+             self.pending_frontends = Some(profile.clone());
+             match &mut self.inner {
+                 RuntimeInner::L4(runtime) => runtime.prepare_tun(profile).await,
+-                RuntimeInner::ConnectIp(_) => Ok(()),
++                RuntimeInner::ConnectIp(_) | RuntimeInner::Disabled { .. } => Ok(()),
+             }
+         };
+         let result = result.map_err(|error| self.preserve_underlay_error(error));
+@@ -1179,6 +1291,7 @@ impl DataPlaneRuntime {
+             match &mut self.inner {
+                 RuntimeInner::ConnectIp(runtime) => runtime.quiesce_frontends(),
+                 RuntimeInner::L4(runtime) => runtime.quiesce_frontends(),
++                RuntimeInner::Disabled { .. } => {}
+             }
+         }
+     }
+@@ -1240,6 +1353,7 @@ impl DataPlaneRuntime {
+                         runtime.reconfigure_frontends(&profile).await
+                     }
+                     RuntimeInner::L4(runtime) => runtime.reconfigure_frontends(&profile).await,
++                    RuntimeInner::Disabled { .. } => Err(TransportError::UnsupportedOperatingMode),
+                 }
+             }
+             .await;
+@@ -1343,15 +1457,20 @@ impl DataPlaneRuntime {
+         )
+     }
+     pub fn warp_internal_network(&self) -> crate::InternalNetwork {
++        if let Some(upstream) = &self.upstream_network {
++            return upstream.clone();
++        }
+         match &self.inner {
+             RuntimeInner::ConnectIp(r) => r.internal_network(),
+             RuntimeInner::L4(r) => r.internal_network(),
++            RuntimeInner::Disabled { .. } => unreachable!("disabled implies upstream"),
+         }
+     }
+     pub fn underlay_monitor(&self) -> ManagedTunnelMonitor {
+         match &self.inner {
+             RuntimeInner::ConnectIp(r) => r.monitor(),
+             RuntimeInner::L4(r) => r.monitor.clone(),
++            RuntimeInner::Disabled { monitor, .. } => monitor.clone(),
+         }
+     }
+     pub fn request_recovery(&self) {
+@@ -1359,13 +1478,13 @@ impl DataPlaneRuntime {
+     }
+     pub fn mode(&self) -> DataPlaneMode {
+         match &self.inner {
+-            RuntimeInner::ConnectIp(_) => DataPlaneMode::ConnectIp,
++            RuntimeInner::ConnectIp(_) | RuntimeInner::Disabled { .. } => DataPlaneMode::ConnectIp,
+             RuntimeInner::L4(_) => DataPlaneMode::L4Proxy,
+         }
+     }
+     pub fn l4_snapshot(&self) -> Option<L4Snapshot> {
+         match &self.inner {
+-            RuntimeInner::ConnectIp(_) => None,
++            RuntimeInner::ConnectIp(_) | RuntimeInner::Disabled { .. } => None,
+             RuntimeInner::L4(runtime) => Some(runtime.client.snapshot()),
+         }
+     }
+@@ -1376,6 +1495,7 @@ impl DataPlaneRuntime {
+         match &self.inner {
+             RuntimeInner::ConnectIp(r) => r.assigned_ipv4(),
+             RuntimeInner::L4(r) => r.assigned_ipv4,
++            RuntimeInner::Disabled { .. } => self.warp_network.ipv4.unwrap_or(Ipv4Addr::UNSPECIFIED),
+         }
+     }
+     pub fn assigned_ipv6(&self) -> Ipv6Addr {
+@@ -1385,6 +1505,7 @@ impl DataPlaneRuntime {
+         match &self.inner {
+             RuntimeInner::ConnectIp(r) => r.assigned_ipv6(),
+             RuntimeInner::L4(r) => r.assigned_ipv6,
++            RuntimeInner::Disabled { .. } => self.warp_network.ipv6.unwrap_or(Ipv6Addr::UNSPECIFIED),
+         }
+     }
+     pub fn monitor(&self) -> ManagedTunnelMonitor {
+@@ -1394,6 +1515,7 @@ impl DataPlaneRuntime {
+         match &self.inner {
+             RuntimeInner::ConnectIp(r) => r.monitor(),
+             RuntimeInner::L4(r) => r.monitor.clone(),
++            RuntimeInner::Disabled { monitor, .. } => monitor.clone(),
+         }
+     }
+     pub fn path(&self) -> RuntimePath {
+@@ -1501,6 +1623,7 @@ impl DataPlaneRuntime {
+         match &self.inner {
+             RuntimeInner::ConnectIp(r) => r.diagnostic_dns_context(),
+             RuntimeInner::L4(r) => r.diagnostic_dns_context(),
++            RuntimeInner::Disabled { protector, cancellation, .. } => (protector.clone(), cancellation.child_token()),
+         }
+     }
+     pub fn performance(&self) -> ProxyPerformanceSnapshot {
+@@ -1510,6 +1633,7 @@ impl DataPlaneRuntime {
+         match &self.inner {
+             RuntimeInner::ConnectIp(r) => r.performance(),
+             RuntimeInner::L4(r) => r.performance(),
++            RuntimeInner::Disabled { .. } => Default::default(),
+         }
+     }
+     pub fn failure(&self) -> Option<String> {
+@@ -1519,6 +1643,7 @@ impl DataPlaneRuntime {
+         match &self.inner {
+             RuntimeInner::ConnectIp(r) => r.failure(),
+             RuntimeInner::L4(r) => r.failure(),
++            RuntimeInner::Disabled { .. } => None,
+         }
+     }
+     pub fn listeners(&self) -> &[SocketAddr] {
+@@ -1531,6 +1656,7 @@ impl DataPlaneRuntime {
+         match &self.inner {
+             RuntimeInner::ConnectIp(r) => r.listeners(),
+             RuntimeInner::L4(r) => r.listeners(),
++            RuntimeInner::Disabled { .. } => &[],
+         }
+     }
+     pub fn socks5_listeners(&self) -> &[SocketAddr] {
+@@ -1543,6 +1669,7 @@ impl DataPlaneRuntime {
+         match &self.inner {
+             RuntimeInner::ConnectIp(r) => r.socks5_listeners(),
+             RuntimeInner::L4(r) => r.socks5_listeners(),
++            RuntimeInner::Disabled { .. } => &[],
+         }
+     }
+     pub fn http_listeners(&self) -> &[SocketAddr] {
+@@ -1555,6 +1682,7 @@ impl DataPlaneRuntime {
+         match &self.inner {
+             RuntimeInner::ConnectIp(r) => r.http_listeners(),
+             RuntimeInner::L4(r) => r.http_listeners(),
++            RuntimeInner::Disabled { .. } => &[],
+         }
+     }
+     pub async fn reconfigure_frontends(&mut self, profile: &Profile) -> Result<(), TransportError> {
+@@ -1593,6 +1721,7 @@ impl DataPlaneRuntime {
+         match &mut self.inner {
+             RuntimeInner::ConnectIp(r) => r.reconfigure_frontends(profile).await,
+             RuntimeInner::L4(r) => r.reconfigure_frontends(profile).await,
++            RuntimeInner::Disabled { .. } => Err(TransportError::UnsupportedOperatingMode),
+         }
+     }
+     pub fn attach_tun(&mut self) -> Result<TunPacketIo, TransportError> {
+@@ -1616,6 +1745,7 @@ impl DataPlaneRuntime {
+                     .ok_or(TransportError::UnsupportedOperatingMode)?
+                     .attach()?,
+             ),
++            RuntimeInner::Disabled { .. } => return Err(TransportError::TunnelClosed),
+         };
+         Ok(TunPacketIo { inner })
+     }
+@@ -1631,6 +1761,7 @@ impl DataPlaneRuntime {
+                     b.cancel();
+                 }
+             }
++            RuntimeInner::Disabled { .. } => {}
+         }
+     }
+     pub async fn send_packet(&self, packet: &[u8]) -> Result<(), TransportError> {
+@@ -1654,6 +1785,7 @@ impl DataPlaneRuntime {
+                 .send(packet)
+                 .await
+                 .map_err(|_| TransportError::TunnelClosed),
++            RuntimeInner::Disabled { .. } => Err(TransportError::TunnelClosed),
+         }
+     }
+     pub fn cancel_immediately(&mut self) {
+@@ -1671,6 +1803,7 @@ impl DataPlaneRuntime {
+         match &mut self.inner {
+             RuntimeInner::ConnectIp(r) => r.cancel_immediately(),
+             RuntimeInner::L4(r) => r.cancel_immediately(),
++            RuntimeInner::Disabled { cancellation, .. } => cancellation.cancel(),
+         }
+     }
+     pub async fn shutdown(&mut self) {
+@@ -1683,6 +1816,7 @@ impl DataPlaneRuntime {
+         match &mut self.inner {
+             RuntimeInner::ConnectIp(r) => r.shutdown().await,
+             RuntimeInner::L4(r) => r.shutdown().await,
++            RuntimeInner::Disabled { .. } => {}
+         }
+     }
+ }
+diff --git a/crates/usque-transport/src/exit_region/direct.rs b/crates/usque-transport/src/exit_region/direct.rs
+index dd79cc2..764f7b5 100644
+--- aa/crates/usque-transport/src/exit_region/direct.rs
++++ b/crates/usque-transport/src/exit_region/direct.rs
+@@ -303,6 +303,10 @@ impl Access {
+         remote: SocketAddr,
+         cancel: &CancellationToken,
+     ) -> Result<Udp, DialError> {
++        if self.socks {
++            // SOCKS UDP relay address is learned from the proxy itself.
++            self.register(remote)?;
++        }
+         self.check(remote)?;
+         let generation = self.generation.unwrap_or_default();
+         let (socket, lease) = if remote.ip().is_loopback() {
+@@ -515,3 +519,53 @@ mod tests {
+         assert!(relay_allowed(public, socket("8.8.8.8:4321")));
+     }
+ }
++
++/// Physical network that may only reach the upstream proxy endpoint.
++/// Used when WARP is bypassed: user -> upstream proxy -> chain exit.
++pub(crate) fn upstream_physical_network(
++    profile: &Profile,
++    prepared: &PreparedProfile,
++    protector: Arc<dyn SocketProtector>,
++    cancel: CancellationToken,
++) -> Result<InternalNetwork, TransportError> {
++    let Some(ValidatedProfile::Proxy(proxy)) = prepared.custom.as_deref() else {
++        return Err(RegionError::MissingHelper.into());
++    };
++    let permission = Arc::new(Permission {
++        denied: Default::default(),
++        cancel: cancel.clone(),
++    });
++    let dns_access: Arc<dyn SocketProtector> =
++        Arc::new(HelperDns(protector.clone(), permission.clone()));
++    let dns = crate::encrypted_dns::configure_direct_dns(
++        &profile.direct_dns,
++        dns_access,
++        Default::default(),
++        &cancel,
++    )?;
++    let (health, rx) = tokio::sync::watch::channel(RuntimeHealth::Connected {
++        path: crate::RuntimePath {
++            transport: usque_core::Transport::Http3,
++            endpoint_family: AddressFamily::Ipv4,
++            ipv4_available: true,
++            ipv6_available: true,
++        },
++        reconnect_count: 0,
++    });
++    let access = Arc::new(Access {
++        permission,
++        generation: protector.network_generation(),
++        protector,
++        dns,
++        endpoints: vec![proxy.endpoint.clone()],
++        authorized: Mutex::new(Vec::new()),
++        private: profile.private_network.clone(),
++        listeners: Vec::new(),
++        socks: proxy.protocol == ChainProtocol::Socks5,
++        cancel: cancel.clone(),
++        _health: health,
++    });
++    let mut network = InternalNetwork::for_streams(access.clone(), rx, cancel);
++    network.direct_helper = Some(access);
++    Ok(network)
++}
+diff --git a/crates/usque-transport/src/internal_network.rs b/crates/usque-transport/src/internal_network.rs
+index 5f0d242..4f2135d 100644
+--- aa/crates/usque-transport/src/internal_network.rs
++++ b/crates/usque-transport/src/internal_network.rs
+@@ -51,6 +51,7 @@ pub struct InternalNetwork {
+     cancellation: CancellationToken,
+     packet_channel: Option<(Channel, Ipv4Addr, Ipv6Addr)>,
+     pub(crate) direct_helper: Option<Arc<crate::exit_region::direct::Access>>,
++    pub(crate) udp_factory: Option<Arc<dyn crate::proxy_udp::UdpFactory>>,
+ }
+ 
+ /// Address races retain the same health, cancellation and private-network gate
+@@ -287,6 +288,7 @@ impl InternalNetwork {
+             cancellation: stack.cancellation.clone(),
+             packet_channel: Some((stack.channel.clone(), ipv4, ipv6)),
+             direct_helper: None,
++            udp_factory: None,
+         }
+     }
+     pub(crate) fn for_streams(
+@@ -308,8 +310,19 @@ impl InternalNetwork {
+             cancellation,
+             packet_channel: None,
+             direct_helper: None,
++            udp_factory: None,
+         }
+     }
++    pub(crate) fn for_upstream(
++        dialer: Arc<dyn TcpDialer>,
++        udp_factory: Option<Arc<dyn crate::proxy_udp::UdpFactory>>,
++        health: watch::Receiver<RuntimeHealth>,
++        cancellation: CancellationToken,
++    ) -> Self {
++        let mut net = Self::for_streams(dialer, health, cancellation);
++        net.udp_factory = udp_factory;
++        net
++    }
+     pub(crate) fn health(&self) -> watch::Receiver<RuntimeHealth> {
+         self.health.clone()
+     }
+@@ -318,7 +331,7 @@ impl InternalNetwork {
+         self.cancellation.cancelled().await;
+     }
+     pub(crate) fn supports_udp(&self) -> bool {
+-        self.packet_channel.is_some() || self.direct_helper.is_some()
++        self.packet_channel.is_some() || self.direct_helper.is_some() || self.udp_factory.is_some()
+     }
+     #[cfg(feature = "wireguard")]
+     pub(crate) fn probe_generation(&self) -> Option<(u64, Option<u64>)> {
+@@ -506,6 +519,14 @@ impl InternalNetwork {
+                 .await
+                 .map(|udp| InternalUdp::Direct(Box::new(udp)));
+         }
++        if let Some(factory) = &self.udp_factory {
++            // Upstream SOCKS5 UDP association (HTTP upstream has no factory).
++            let assoc = factory
++                .open(cancel, Instant::now() + CONNECT_TIMEOUT)
++                .await?;
++            assoc.prepare().await?;
++            return Ok(InternalUdp::Socks { assoc, remote });
++        }
+         let (channel, ipv4, ipv6) = self.packet_channel.as_ref().ok_or(DialError::Closed)?;
+         if !matches!(self.health_snapshot(), RuntimeHealth::Connected { .. }) {
+             return Err(DialError::Closed);
+@@ -1122,6 +1143,10 @@ impl InternalNetwork {
+ pub(crate) enum InternalUdp {
+     Stack(Box<StackUdp>),
+     Direct(Box<crate::exit_region::direct::Udp>),
++    Socks {
++        assoc: Arc<dyn crate::proxy_udp::UdpAssociation>,
++        remote: SocketAddr,
++    },
+ }
+ 
+ impl InternalUdp {
+@@ -1129,6 +1154,10 @@ impl InternalUdp {
+         match self {
+             Self::Stack(udp) => udp.socket.local_addr(),
+             Self::Direct(udp) => udp.local,
++            Self::Socks { remote, .. } => SocketAddr::new(
++                if remote.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() },
++                0,
++            ),
+         }
+     }
+ 
+@@ -1158,6 +1187,9 @@ impl InternalUdp {
+         match self {
+             Self::Stack(udp) => udp.send_owned(packet).await,
+             Self::Direct(udp) => udp.send(&packet).await,
++            Self::Socks { assoc, remote } => {
++                assoc.send(&TcpTarget::address(*remote), &packet).await
++            }
+         }
+     }
+     pub(crate) async fn send_batch(
+@@ -1172,12 +1204,24 @@ impl InternalUdp {
+                 }
+                 Ok(())
+             }
++            Self::Socks { .. } => {
++                while let Some(data) = packets.pop_front() {
++                    self.send_owned(data).await?;
++                }
++                Ok(())
++            }
+         }
+     }
+     pub(crate) async fn recv(&self) -> Result<Bytes, DialError> {
+         match self {
+             Self::Stack(udp) => udp.recv().await,
+             Self::Direct(udp) => udp.receive().await,
++            Self::Socks { assoc, remote } => loop {
++                let (from, data) = assoc.recv().await?;
++                if from.socket_address() == Some(*remote) {
++                    return Ok(data);
++                }
++            },
+         }
+     }
+ }
+diff --git a/crates/usque-transport/src/netstack.rs b/crates/usque-transport/src/netstack.rs
+index 085496d..d51ad9b 100644
+--- aa/crates/usque-transport/src/netstack.rs
++++ b/crates/usque-transport/src/netstack.rs
+@@ -751,6 +751,18 @@ impl ManagedTunnelSender {
+ }
+ 
+ impl ManagedTunnelMonitor {
++    pub(crate) fn detached(health: watch::Receiver<RuntimeHealth>) -> Self {
++        Self {
++            network_path: ActiveNetworkPath::default(),
++            tcp_packet_budget: None,
++            failure: watch::channel(None).1,
++            health,
++            control: watch::channel(PeerNetworkState::default()).1,
++            counters: Arc::new(TrafficCounters::default()),
++            telemetry: crate::ConnectionTelemetry::default(),
++            quality: initial_quality_receiver(&crate::ConnectionTelemetry::default()),
++        }
++    }
+     pub(crate) fn join_on_shutdown(&self) -> bool {
+         self.telemetry.join_on_shutdown
+     }
