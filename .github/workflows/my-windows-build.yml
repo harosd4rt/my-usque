@@ -281,7 +281,7 @@ jobs:
 
       - name: Package, self-sign and create installer
         shell: pwsh
-        run: ./tool/build_windows_local_validation.ps1 -Variant x64-v2 -Version 0.4.199 -BuildLabel my-usque
+        run: ./tool/build_windows_local_validation.ps1 -Variant x64-v2 -Version 0.4.1 -BuildLabel my-usque
 
       - name: Upload installer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
