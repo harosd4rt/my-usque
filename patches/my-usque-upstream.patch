@@ -330,6 +330,20 @@ index bdaf0fd..29808e4 100644
              "exit_region" => exit_region,
              "proxy.socks5_listeners" => proxy.socks5_listeners,
              "proxy.http_listeners" => proxy.http_listeners,
+diff --git a/crates/usque-core/src/reconfigure.rs b/crates/usque-core/src/reconfigure.rs
+index 47f7b5e..fde21f5 100644
+--- a/crates/usque-core/src/reconfigure.rs
++++ b/crates/usque-core/src/reconfigure.rs
+@@ -118,7 +118,8 @@ pub fn classify_reconfigure(previous: &Profile, next: &Profile) -> ReconfigureCl
+         return ReconfigureClass::ColdReconnect;
+     }
+ 
+-    let cold = previous.data_plane != next.data_plane
++    let cold = previous.upstream_proxy != next.upstream_proxy
++        || previous.data_plane != next.data_plane
+         || previous.data_plane == crate::DataPlaneMode::L4Proxy
+             && previous.frontends.tunnel != next.frontends.tunnel
+         || previous.transport != next.transport
 diff --git a/crates/usque-core/src/scenarios.rs b/crates/usque-core/src/scenarios.rs
 index 5044203..87acc50 100644
 --- a/crates/usque-core/src/scenarios.rs
@@ -427,22 +441,30 @@ index 867ed9e..d5693a9 100644
          data_plane: data_plane::to_proto(profile.data_plane),
          congestion_control: congestion::to_proto(profile.congestion_control),
 diff --git a/crates/usque-engine/src/protected_chain.rs b/crates/usque-engine/src/protected_chain.rs
-index 376958d..576155a 100644
+index 376958d..d0098f1 100644
 --- a/crates/usque-engine/src/protected_chain.rs
 +++ b/crates/usque-engine/src/protected_chain.rs
 @@ -262,6 +262,7 @@ impl ControlService {
              status: Some(self.gate_status.clone()),
              cancellation: cancellation.clone(),
              region: Some(self.begin_region_observation()),
-+            upstream: None,
++            upstream: self.prepare_upstream(target)?,
              deadline: Some(
                  tokio::time::Instant::now() + usque_core::endpoint_connection_budget(target),
              ),
 diff --git a/crates/usque-engine/src/vpngate.rs b/crates/usque-engine/src/vpngate.rs
-index a8c6ea1..9cee18a 100644
+index a8c6ea1..f08e939 100644
 --- a/crates/usque-engine/src/vpngate.rs
 +++ b/crates/usque-engine/src/vpngate.rs
-@@ -907,6 +907,25 @@ impl ControlService {
+@@ -904,9 +904,33 @@ impl ControlService {
+                 store: CatalogueStore::new(&self.cache_dir),
+             }))));
+         }
++        if !profile.chain_enabled() && profile.upstream_enabled() {
++            let mut owned = profile.clone();
++            owned.chain_exit = owned.upstream_proxy.clone();
++            return Ok(self.prepare_gate_node(&owned)?.map(Into::into));
++        }
          Ok(self.prepare_gate_node(profile)?.map(Into::into))
      }
  
@@ -481,20 +503,22 @@ index a9a0748..325f5b1 100644
      )
      .await
 diff --git a/crates/usque-transport/src/data_plane.rs b/crates/usque-transport/src/data_plane.rs
-index 41cffcc..5e1dcb0 100644
+index 41cffcc..51edf99 100644
 --- a/crates/usque-transport/src/data_plane.rs
 +++ b/crates/usque-transport/src/data_plane.rs
-@@ -36,6 +36,9 @@ pub struct DataPlaneRuntime {
+@@ -36,6 +36,11 @@ pub struct DataPlaneRuntime {
      pending_frontends: Option<Profile>,
      activation_deadline: Option<Instant>,
      prebound_frontends: Option<crate::masque_runtime::PendingFrontends>,
 +    upstream_network: Option<crate::InternalNetwork>,
++    upstream_physical: Option<crate::InternalNetwork>,
 +    upstream_driver: Option<Arc<crate::proxy_exit::ProxyDialer>>,
 +    upstream_http: bool,
++    upstream_prepared: Option<PreparedProfile>,
  }
  
  /// A validated application-rule replacement. Preparing never changes live
-@@ -60,6 +63,8 @@ pub struct VpnGateStart {
+@@ -60,6 +65,8 @@ pub struct VpnGateStart {
      /// Receives WARP exit region progress for this connection, from its first
      /// round through later recovery rounds.
      pub region: Option<crate::RegionSink>,
@@ -503,7 +527,7 @@ index 41cffcc..5e1dcb0 100644
  }
  pub type ChainExitStart = VpnGateStart;
  struct StartupContext {
-@@ -82,6 +87,13 @@ struct GateRuntime {
+@@ -82,6 +89,13 @@ struct GateRuntime {
  enum RuntimeInner {
      ConnectIp(Box<MasqueRuntime>),
      L4(Box<L4Runtime>),
@@ -517,7 +541,7 @@ index 41cffcc..5e1dcb0 100644
  }
  
  enum ExitDriver {
-@@ -277,6 +289,7 @@ impl DataPlaneRuntime {
+@@ -277,6 +291,7 @@ impl DataPlaneRuntime {
              match &self.inner {
                  RuntimeInner::ConnectIp(r) => r.ads_policy(),
                  RuntimeInner::L4(r) => r.ads_policy(),
@@ -525,7 +549,7 @@ index 41cffcc..5e1dcb0 100644
              }
          }
      }
-@@ -382,6 +395,7 @@ impl DataPlaneRuntime {
+@@ -382,6 +397,7 @@ impl DataPlaneRuntime {
              match &self.inner {
                  RuntimeInner::ConnectIp(runtime) => runtime.update_traffic_policy(disable_quic),
                  RuntimeInner::L4(runtime) => runtime.update_traffic_policy(disable_quic),
@@ -533,17 +557,19 @@ index 41cffcc..5e1dcb0 100644
              }
          }
      }
-@@ -451,6 +465,9 @@ impl DataPlaneRuntime {
+@@ -451,6 +467,11 @@ impl DataPlaneRuntime {
              pending_frontends: None,
              activation_deadline: None,
              prebound_frontends: None,
 +            upstream_network: None,
++            upstream_physical: None,
 +            upstream_driver: None,
++            upstream_prepared: None,
 +            upstream_http: false,
          })
      }
  
-@@ -528,6 +545,7 @@ impl DataPlaneRuntime {
+@@ -528,6 +549,7 @@ impl DataPlaneRuntime {
              cancellation,
              deadline,
              region,
@@ -551,7 +577,25 @@ index 41cffcc..5e1dcb0 100644
          } = gate;
          if continuous {
              telemetry.enable_continuous_connection();
-@@ -577,19 +595,102 @@ impl DataPlaneRuntime {
+@@ -539,6 +561,17 @@ impl DataPlaneRuntime {
+             .unwrap_or_else(|| Instant::now() + usque_core::endpoint_connection_budget(profile));
+         let underlay_deadline =
+             overall_deadline.min(Instant::now() + usque_core::endpoint_underlay_budget(profile));
++        // Upstream alone (no chain exit): WARP off, exit is the upstream proxy itself.
++        let upstream_only_profile;
++        let profile = if !profile.chain_enabled() && profile.upstream_enabled() {
++            let mut owned = profile.clone();
++            owned.chain_exit = owned.upstream_proxy.clone();
++            upstream_only_profile = owned;
++            &upstream_only_profile
++        } else { profile };
++        if profile.upstream_enabled() && upstream.is_none() {
++            return Err(TransportError::VpnGate(GateFailure::Configuration));
++        }
+         if !profile.chain_enabled() {
+             return Self::start_cancellable(
+                 profile,
+@@ -577,19 +610,120 @@ impl DataPlaneRuntime {
          underlay_profile.frontends.http = false;
          underlay_profile.proxy.system_proxy = false;
          underlay_profile.canonicalize_mode();
@@ -570,6 +614,7 @@ index 41cffcc..5e1dcb0 100644
 -        .await
 +        let mut runtime = if profile.upstream_enabled() {
 +            // WARP steps aside: physical -> upstream proxy -> chain exit.
++            let upstream_prepared = upstream.clone();
 +            let upstream = upstream
 +                .ok_or(TransportError::VpnGate(GateFailure::Configuration))?;
 +            let Some(usque_core::chain_exit::ValidatedProfile::Proxy(up_config)) =
@@ -593,7 +638,7 @@ index 41cffcc..5e1dcb0 100644
 +            let counters = Arc::new(crate::netstack::TrafficCounters::default());
 +            let driver = crate::proxy_exit::ProxyDialer::prepare(
 +                &upstream,
-+                physical,
++                physical.clone(),
 +                None,
 +                cancellation.clone(),
 +                budget,
@@ -601,7 +646,10 @@ index 41cffcc..5e1dcb0 100644
 +            )
 +            .map_err(|_| TransportError::VpnGate(GateFailure::Transport))?;
 +            driver.admitted.store(true, std::sync::atomic::Ordering::Release);
-+            driver.verified.store(true, std::sync::atomic::Ordering::Release);
++            // Prove the upstream proxy is actually used/reachable; never fake it.
++            if let Err(_) = driver.verify(overall_deadline).await {
++                return Err(TransportError::VpnGate(GateFailure::Transport));
++            }
 +            let (health_tx, health_rx) = watch::channel(RuntimeHealth::Connected {
 +                path: RuntimePath {
 +                    transport: usque_core::Transport::Http3,
@@ -617,12 +665,24 @@ index 41cffcc..5e1dcb0 100644
 +                    Arc::new(crate::proxy_udp::SocksFactory(driver.clone()))
 +                        as Arc<dyn crate::proxy_udp::UdpFactory>
 +                });
++            let dns = std::sync::Arc::new(crate::dns_stream::StreamDns::new(
++                driver.clone(),
++                protector.clone(),
++                cancellation.clone(),
++                std::sync::Arc::default(),
++            ));
 +            let network = crate::InternalNetwork::for_upstream(
 +                driver.clone(),
 +                udp_factory,
 +                health_rx.clone(),
 +                cancellation.clone(),
-+            );
++            )
++            .with_resolver(crate::dns::Resolver::for_streams(
++                dns,
++                profile.dns_servers.clone(),
++                usque_core::ProxyDnsMode::Remote,
++                protector.clone(),
++            ));
 +            Ok(Self {
 +                endpoint_pool: identity.endpoint_pool(),
 +                endpoint_preset_tier: identity.endpoint_preset_tier().ok(),
@@ -646,7 +706,9 @@ index 41cffcc..5e1dcb0 100644
 +                activation_deadline: None,
 +                prebound_frontends: None,
 +                upstream_network: Some(network),
++                upstream_physical: Some(physical),
 +                upstream_driver: Some(driver),
++                upstream_prepared,
 +                upstream_http,
 +            })
 +        } else {
@@ -667,7 +729,16 @@ index 41cffcc..5e1dcb0 100644
          .inspect_err(|error| {
              if !cancellation.is_cancelled() {
                  let source = match error {
-@@ -625,6 +726,7 @@ impl DataPlaneRuntime {
+@@ -612,7 +746,7 @@ impl DataPlaneRuntime {
+         runtime.transition_status.current_server = pending.current_server;
+         runtime.transition_status.current_profile = pending.current_profile;
+         runtime.transition_status.current_node = None;
+-        if continuous && !selected.is_proxy() {
++        if continuous && !selected.is_proxy() && !profile.upstream_enabled() {
+             let pending_profile = final_profile(
+                 profile,
+                 &FinalNetworkParameters {
+@@ -625,6 +759,7 @@ impl DataPlaneRuntime {
              let services = match &runtime.inner {
                  RuntimeInner::ConnectIp(inner) => inner.proxy_services(&pending_profile),
                  RuntimeInner::L4(inner) => inner.proxy_services(),
@@ -675,15 +746,15 @@ index 41cffcc..5e1dcb0 100644
              };
              runtime.prebound_frontends = Some(
                  crate::masque_runtime::PendingFrontends::start(&pending_profile, services)
-@@ -669,6 +771,7 @@ impl DataPlaneRuntime {
+@@ -669,6 +804,7 @@ impl DataPlaneRuntime {
                          cancellation: cancellation.clone(),
                          deadline: Some(deadline),
                          region: None,
-+                        upstream: None,
++                        upstream: runtime.upstream_prepared.clone(),
                      },
                  )
                  .await
-@@ -755,6 +858,7 @@ impl DataPlaneRuntime {
+@@ -755,6 +891,7 @@ impl DataPlaneRuntime {
              cancellation,
              deadline,
              region: _,
@@ -691,19 +762,47 @@ index 41cffcc..5e1dcb0 100644
          } = gate;
          let connection_deadline =
              deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(180));
-@@ -815,6 +919,11 @@ impl DataPlaneRuntime {
+@@ -815,7 +952,21 @@ impl DataPlaneRuntime {
                  crate::vpngate::node_progress(s, &health, GateStage::ConnectingServer)
              });
          }
+-        let warp = self.warp_internal_network();
 +        if self.upstream_http && prepared.protocol.requires_udp() {
 +            // HTTP CONNECT upstream is TCP-only; Proton/WireGuard/OpenVPN-UDP
 +            // need SOCKS5 with UDP. Fail clearly instead of hanging.
 +            return Err(TransportError::VpnGate(GateFailure::Configuration));
 +        }
-         let warp = self.warp_internal_network();
++        let upstream_only = profile.upstream_enabled()
++            && profile.chain_exit.is_some()
++            && profile.chain_exit == profile.upstream_proxy;
++        let warp = if upstream_only {
++            self.upstream_physical
++                .clone()
++                .unwrap_or_else(|| self.warp_internal_network())
++        } else {
++            self.warp_internal_network()
++        };
          let telemetry = self.underlay_monitor().network_quality_telemetry();
          if let Some(usque_core::chain_exit::ValidatedProfile::Proxy(config)) =
-@@ -1071,6 +1180,7 @@ impl DataPlaneRuntime {
+             prepared.custom.as_deref()
+@@ -1066,11 +1217,24 @@ impl DataPlaneRuntime {
+         if self.stopped {
+             return Err(TransportError::TunnelClosed);
+         }
++        // Never continue on the old underlay when upstream was toggled:
++        // WARP-built runtime + upstream on (or vice versa) needs cold start.
++        if profile.upstream_enabled() != self.upstream_network.is_some() {
++            return Err(TransportError::VpnGate(GateFailure::Configuration));
++        }
++        let upstream_only_profile;
++        let profile = if !profile.chain_enabled() && profile.upstream_enabled() {
++            let mut owned = profile.clone();
++            owned.chain_exit = owned.upstream_proxy.clone();
++            upstream_only_profile = owned;
++            &upstream_only_profile
++        } else { profile };
+         self.activation_deadline = Some(deadline);
+         self.quiesce_final();
          let protector = match &self.inner {
              RuntimeInner::ConnectIp(runtime) => runtime.diagnostic_dns_context().0,
              RuntimeInner::L4(runtime) => runtime.diagnostic_dns_context().0,
@@ -711,7 +810,7 @@ index 41cffcc..5e1dcb0 100644
          };
          if let Some(gate) = &mut self.gate {
              gate.frontend.shutdown().await;
-@@ -1081,6 +1191,7 @@ impl DataPlaneRuntime {
+@@ -1081,6 +1245,7 @@ impl DataPlaneRuntime {
          match &mut self.inner {
              RuntimeInner::ConnectIp(runtime) => runtime.suspend_frontends().await,
              RuntimeInner::L4(runtime) => runtime.suspend_frontends().await,
@@ -719,15 +818,15 @@ index 41cffcc..5e1dcb0 100644
          }
          self.transition_status = GateSelection::pending_status(selected.as_ref());
          let health = self.underlay_monitor().health();
-@@ -1105,6 +1216,7 @@ impl DataPlaneRuntime {
+@@ -1105,6 +1270,7 @@ impl DataPlaneRuntime {
                              cancellation: cancellation.clone(),
                              deadline: self.activation_deadline,
                              region: None,
-+                            upstream: None,
++                            upstream: self.upstream_prepared.clone(),
                          },
                      ))
                      .await
-@@ -1116,7 +1228,7 @@ impl DataPlaneRuntime {
+@@ -1116,7 +1282,7 @@ impl DataPlaneRuntime {
              self.pending_frontends = Some(profile.clone());
              match &mut self.inner {
                  RuntimeInner::L4(runtime) => runtime.prepare_tun(profile).await,
@@ -736,7 +835,7 @@ index 41cffcc..5e1dcb0 100644
              }
          };
          let result = result.map_err(|error| self.preserve_underlay_error(error));
-@@ -1179,6 +1291,7 @@ impl DataPlaneRuntime {
+@@ -1179,6 +1345,7 @@ impl DataPlaneRuntime {
              match &mut self.inner {
                  RuntimeInner::ConnectIp(runtime) => runtime.quiesce_frontends(),
                  RuntimeInner::L4(runtime) => runtime.quiesce_frontends(),
@@ -744,7 +843,7 @@ index 41cffcc..5e1dcb0 100644
              }
          }
      }
-@@ -1240,6 +1353,7 @@ impl DataPlaneRuntime {
+@@ -1240,6 +1407,7 @@ impl DataPlaneRuntime {
                          runtime.reconfigure_frontends(&profile).await
                      }
                      RuntimeInner::L4(runtime) => runtime.reconfigure_frontends(&profile).await,
@@ -752,7 +851,7 @@ index 41cffcc..5e1dcb0 100644
                  }
              }
              .await;
-@@ -1343,15 +1457,20 @@ impl DataPlaneRuntime {
+@@ -1343,15 +1511,20 @@ impl DataPlaneRuntime {
          )
      }
      pub fn warp_internal_network(&self) -> crate::InternalNetwork {
@@ -773,7 +872,7 @@ index 41cffcc..5e1dcb0 100644
          }
      }
      pub fn request_recovery(&self) {
-@@ -1359,13 +1478,13 @@ impl DataPlaneRuntime {
+@@ -1359,13 +1532,13 @@ impl DataPlaneRuntime {
      }
      pub fn mode(&self) -> DataPlaneMode {
          match &self.inner {
@@ -789,7 +888,7 @@ index 41cffcc..5e1dcb0 100644
              RuntimeInner::L4(runtime) => Some(runtime.client.snapshot()),
          }
      }
-@@ -1376,6 +1495,7 @@ impl DataPlaneRuntime {
+@@ -1376,6 +1549,7 @@ impl DataPlaneRuntime {
          match &self.inner {
              RuntimeInner::ConnectIp(r) => r.assigned_ipv4(),
              RuntimeInner::L4(r) => r.assigned_ipv4,
@@ -797,7 +896,7 @@ index 41cffcc..5e1dcb0 100644
          }
      }
      pub fn assigned_ipv6(&self) -> Ipv6Addr {
-@@ -1385,6 +1505,7 @@ impl DataPlaneRuntime {
+@@ -1385,6 +1559,7 @@ impl DataPlaneRuntime {
          match &self.inner {
              RuntimeInner::ConnectIp(r) => r.assigned_ipv6(),
              RuntimeInner::L4(r) => r.assigned_ipv6,
@@ -805,7 +904,7 @@ index 41cffcc..5e1dcb0 100644
          }
      }
      pub fn monitor(&self) -> ManagedTunnelMonitor {
-@@ -1394,6 +1515,7 @@ impl DataPlaneRuntime {
+@@ -1394,6 +1569,7 @@ impl DataPlaneRuntime {
          match &self.inner {
              RuntimeInner::ConnectIp(r) => r.monitor(),
              RuntimeInner::L4(r) => r.monitor.clone(),
@@ -813,7 +912,7 @@ index 41cffcc..5e1dcb0 100644
          }
      }
      pub fn path(&self) -> RuntimePath {
-@@ -1501,6 +1623,7 @@ impl DataPlaneRuntime {
+@@ -1501,6 +1677,7 @@ impl DataPlaneRuntime {
          match &self.inner {
              RuntimeInner::ConnectIp(r) => r.diagnostic_dns_context(),
              RuntimeInner::L4(r) => r.diagnostic_dns_context(),
@@ -821,7 +920,7 @@ index 41cffcc..5e1dcb0 100644
          }
      }
      pub fn performance(&self) -> ProxyPerformanceSnapshot {
-@@ -1510,6 +1633,7 @@ impl DataPlaneRuntime {
+@@ -1510,6 +1687,7 @@ impl DataPlaneRuntime {
          match &self.inner {
              RuntimeInner::ConnectIp(r) => r.performance(),
              RuntimeInner::L4(r) => r.performance(),
@@ -829,7 +928,7 @@ index 41cffcc..5e1dcb0 100644
          }
      }
      pub fn failure(&self) -> Option<String> {
-@@ -1519,6 +1643,7 @@ impl DataPlaneRuntime {
+@@ -1519,6 +1697,7 @@ impl DataPlaneRuntime {
          match &self.inner {
              RuntimeInner::ConnectIp(r) => r.failure(),
              RuntimeInner::L4(r) => r.failure(),
@@ -837,7 +936,7 @@ index 41cffcc..5e1dcb0 100644
          }
      }
      pub fn listeners(&self) -> &[SocketAddr] {
-@@ -1531,6 +1656,7 @@ impl DataPlaneRuntime {
+@@ -1531,6 +1710,7 @@ impl DataPlaneRuntime {
          match &self.inner {
              RuntimeInner::ConnectIp(r) => r.listeners(),
              RuntimeInner::L4(r) => r.listeners(),
@@ -845,7 +944,7 @@ index 41cffcc..5e1dcb0 100644
          }
      }
      pub fn socks5_listeners(&self) -> &[SocketAddr] {
-@@ -1543,6 +1669,7 @@ impl DataPlaneRuntime {
+@@ -1543,6 +1723,7 @@ impl DataPlaneRuntime {
          match &self.inner {
              RuntimeInner::ConnectIp(r) => r.socks5_listeners(),
              RuntimeInner::L4(r) => r.socks5_listeners(),
@@ -853,7 +952,7 @@ index 41cffcc..5e1dcb0 100644
          }
      }
      pub fn http_listeners(&self) -> &[SocketAddr] {
-@@ -1555,6 +1682,7 @@ impl DataPlaneRuntime {
+@@ -1555,6 +1736,7 @@ impl DataPlaneRuntime {
          match &self.inner {
              RuntimeInner::ConnectIp(r) => r.http_listeners(),
              RuntimeInner::L4(r) => r.http_listeners(),
@@ -861,7 +960,7 @@ index 41cffcc..5e1dcb0 100644
          }
      }
      pub async fn reconfigure_frontends(&mut self, profile: &Profile) -> Result<(), TransportError> {
-@@ -1593,6 +1721,7 @@ impl DataPlaneRuntime {
+@@ -1593,6 +1775,7 @@ impl DataPlaneRuntime {
          match &mut self.inner {
              RuntimeInner::ConnectIp(r) => r.reconfigure_frontends(profile).await,
              RuntimeInner::L4(r) => r.reconfigure_frontends(profile).await,
@@ -869,7 +968,7 @@ index 41cffcc..5e1dcb0 100644
          }
      }
      pub fn attach_tun(&mut self) -> Result<TunPacketIo, TransportError> {
-@@ -1616,6 +1745,7 @@ impl DataPlaneRuntime {
+@@ -1616,6 +1799,7 @@ impl DataPlaneRuntime {
                      .ok_or(TransportError::UnsupportedOperatingMode)?
                      .attach()?,
              ),
@@ -877,7 +976,7 @@ index 41cffcc..5e1dcb0 100644
          };
          Ok(TunPacketIo { inner })
      }
-@@ -1631,6 +1761,7 @@ impl DataPlaneRuntime {
+@@ -1631,6 +1815,7 @@ impl DataPlaneRuntime {
                      b.cancel();
                  }
              }
@@ -885,7 +984,7 @@ index 41cffcc..5e1dcb0 100644
          }
      }
      pub async fn send_packet(&self, packet: &[u8]) -> Result<(), TransportError> {
-@@ -1654,6 +1785,7 @@ impl DataPlaneRuntime {
+@@ -1654,6 +1839,7 @@ impl DataPlaneRuntime {
                  .send(packet)
                  .await
                  .map_err(|_| TransportError::TunnelClosed),
@@ -893,7 +992,7 @@ index 41cffcc..5e1dcb0 100644
          }
      }
      pub fn cancel_immediately(&mut self) {
-@@ -1671,6 +1803,7 @@ impl DataPlaneRuntime {
+@@ -1671,6 +1857,7 @@ impl DataPlaneRuntime {
          match &mut self.inner {
              RuntimeInner::ConnectIp(r) => r.cancel_immediately(),
              RuntimeInner::L4(r) => r.cancel_immediately(),
@@ -901,7 +1000,7 @@ index 41cffcc..5e1dcb0 100644
          }
      }
      pub async fn shutdown(&mut self) {
-@@ -1683,6 +1816,7 @@ impl DataPlaneRuntime {
+@@ -1683,6 +1870,7 @@ impl DataPlaneRuntime {
          match &mut self.inner {
              RuntimeInner::ConnectIp(r) => r.shutdown().await,
              RuntimeInner::L4(r) => r.shutdown().await,
@@ -909,6 +1008,18 @@ index 41cffcc..5e1dcb0 100644
          }
      }
  }
+@@ -2566,6 +2754,11 @@ mod tests {
+             pending_frontends: None,
+             activation_deadline: None,
+             prebound_frontends: None,
++            upstream_network: None,
++            upstream_physical: None,
++            upstream_driver: None,
++            upstream_http: false,
++            upstream_prepared: None,
+         };
+         (runtime, channels)
+     }
 diff --git a/crates/usque-transport/src/exit_region/direct.rs b/crates/usque-transport/src/exit_region/direct.rs
 index dd79cc2..764f7b5 100644
 --- a/crates/usque-transport/src/exit_region/direct.rs
