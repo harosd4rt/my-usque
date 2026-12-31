@@ -65,59 +65,69 @@ index de48ce5..85f402b 100644
    'exit_region': p.exitRegion,
    'congestion_control': p.congestionControl,
    'private_network': p.privateNetwork,
-diff --git a/apps/usque_gui/lib/screens/chain_proxy_screen.dart b/apps/usque_gui/lib/screens/chain_proxy_screen.dart
-index c7235f9..db93c6f 100644
---- a/apps/usque_gui/lib/screens/chain_proxy_screen.dart
-+++ b/apps/usque_gui/lib/screens/chain_proxy_screen.dart
-@@ -1220,6 +1220,48 @@ class _CustomChainEditorState extends State<_CustomChainEditor> {
-                 ],
-               ),
-             ),
-+          if (widget.source.isProxy && _supported && !_sceneDraft)
-+            SliverToBoxAdapter(
-+              child: Padding(
-+                padding: const EdgeInsets.only(top: 24),
-+                child: ContentSection(
-+                  title: 'Upstream proxy',
-+                  gap: 12,
-+                  children: [
-+                    const Text(
-+                      'When enabled, WARP is bypassed: you -> this proxy -> '
-+                      'Proton / VPN Gate. SOCKS5 supports UDP; HTTP is TCP-only.',
-+                    ),
-+                    for (final profile in profiles)
-+                      SwitchListTile(
-+                        title: Text(profile.name),
-+                        subtitle: Text(profile.transportLabel),
-+                        value:
-+                            _app.activeProfile.upstreamProxy?.enabled == true &&
-+                            _app.activeProfile.upstreamProxy?.profileId ==
-+                                profile.id,
-+                        onChanged: _saving
-+                            ? null
-+                            : (value) async {
-+                                final next = _app.activeProfile.copyWith(
-+                                  upstreamProxy: ChainExitSettings(
-+                                    enabled: value,
-+                                    source: widget.source,
-+                                    profileId: profile.id,
-+                                    revision: profile.revision,
-+                                  ),
-+                                );
-+                                await _app.saveNetwork(
-+                                  next,
-+                                  changedFields: const ['upstream_proxy'],
-+                                );
+diff --git a/apps/usque_gui/lib/screens/proxy_screen.dart b/apps/usque_gui/lib/screens/proxy_screen.dart
+index 7e8fa76..3495639 100644
+--- a/apps/usque_gui/lib/screens/proxy_screen.dart
++++ b/apps/usque_gui/lib/screens/proxy_screen.dart
+@@ -17,6 +17,7 @@ import '../widgets/local_proxy_outputs.dart';
+ import '../widgets/save_changes_bar.dart';
+ import '../widgets/tv_text_input.dart';
+ import 'chain_proxy_screen.dart';
++import '../models/chain_exit_models.dart';
+ import 'exit_region_screen.dart';
+ 
+ ({String key, bool username})? proxyAuthError(
+@@ -63,6 +64,7 @@ class _ProxyScreenState extends State<ProxyScreen> {
+   bool _saved = false;
+   bool _loading = false;
+   bool _validationAttempted = false;
++  List<ChainProfileSummary> _upstreamProfiles = const [];
+   String? _saveError;
+   String? _validationError;
+ 
+@@ -77,6 +79,15 @@ class _ProxyScreenState extends State<ProxyScreen> {
+   void initState() {
+     super.initState();
+     _load(widget.controller.activeProfile.proxy);
++    _loadUpstreamProfiles();
++  }
++
++  Future<void> _loadUpstreamProfiles() async {
++    try {
++      final result = await widget.controller.chainProfile({'action': 'list'});
++      if (!mounted) return;
++      setState(() => _upstreamProfiles = result.profiles.where((p) => p.source.isProxy).toList());
++    } catch (_) {}
+   }
+ 
+   @override
+@@ -324,6 +335,26 @@ class _ProxyScreenState extends State<ProxyScreen> {
+                   PanelStack(
+                     spacing: 32,
+                     children: [
++                      ContentGroup(
++                        title: 'Upstream proxy',
++                        children: [
++                          const Padding(
++                            padding: EdgeInsets.symmetric(horizontal: 16, vertical: 8),
++                            child: Text('Global: when enabled, WARP is bypassed and Proton VPN / VPN Gate connect through this proxy. SOCKS5 supports UDP; HTTP is TCP-only. Add the proxy first in Chain proxy > Add proxy.'),
++                          ),
++                          for (final upstream in _upstreamProfiles)
++                            SwitchListTile(
++                              title: Text(upstream.name),
++                              subtitle: Text(upstream.transportLabel),
++                              value: profile.upstreamProxy?.enabled == true && profile.upstreamProxy?.profileId == upstream.id,
++                              onChanged: _saving ? null : (value) async {
++                                final next = profile.copyWith(upstreamProxy: ChainExitSettings(enabled: value, source: upstream.source, profileId: upstream.id, revision: upstream.revision));
++                                await widget.controller.saveNetwork(next, changedFields: const ['upstream_proxy']);
 +                                if (mounted) setState(() {});
 +                              },
++                            ),
++                        ],
 +                      ),
-+                  ],
-+                ),
-+              ),
-+            ),
-           if (widget.source == ChainSource.warpWireguard && _supported)
-             SliverToBoxAdapter(
-               child: Padding(
+                       ContentGroup(
+                         title: strings.get('proxy_exit_group'),
+                         children: [
 diff --git a/crates/usque-core/src/chain_exit/mod.rs b/crates/usque-core/src/chain_exit/mod.rs
 index 752dcf3..f910649 100644
 --- a/crates/usque-core/src/chain_exit/mod.rs
