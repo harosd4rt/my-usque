@@ -32,7 +32,7 @@ jobs:
           path: my-usque-repo
 
       - name: Apply upstream proxy patch
-        run: git apply my-usque-repo/patches/my-usque-upstream.patch
+        run: git apply --ignore-whitespace --whitespace=fix my-usque-repo/patches/my-usque-upstream.patch
 
       - name: Install Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
