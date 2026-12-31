@@ -1,6 +1,6 @@
 diff --git a/apps/usque_gui/lib/models/app_models.dart b/apps/usque_gui/lib/models/app_models.dart
 index 40e7766..10c3df7 100644
---- aa/apps/usque_gui/lib/models/app_models.dart
+--- a/apps/usque_gui/lib/models/app_models.dart
 +++ b/apps/usque_gui/lib/models/app_models.dart
 @@ -1290,6 +1290,7 @@ class UsqueProfile {
      this.warpDns = const WarpDnsSettings(),
@@ -55,7 +55,7 @@ index 40e7766..10c3df7 100644
            : const VpnGateSettings(),
 diff --git a/apps/usque_gui/lib/models/network_settings.dart b/apps/usque_gui/lib/models/network_settings.dart
 index de48ce5..85f402b 100644
---- aa/apps/usque_gui/lib/models/network_settings.dart
+--- a/apps/usque_gui/lib/models/network_settings.dart
 +++ b/apps/usque_gui/lib/models/network_settings.dart
 @@ -134,6 +134,7 @@ Map<String, Object?> _fields(UsqueProfile p) => {
    'data_plane': p.dataPlane,
@@ -67,7 +67,7 @@ index de48ce5..85f402b 100644
    'private_network': p.privateNetwork,
 diff --git a/apps/usque_gui/lib/screens/chain_proxy_screen.dart b/apps/usque_gui/lib/screens/chain_proxy_screen.dart
 index c7235f9..db93c6f 100644
---- aa/apps/usque_gui/lib/screens/chain_proxy_screen.dart
+--- a/apps/usque_gui/lib/screens/chain_proxy_screen.dart
 +++ b/apps/usque_gui/lib/screens/chain_proxy_screen.dart
 @@ -1220,6 +1220,48 @@ class _CustomChainEditorState extends State<_CustomChainEditor> {
                  ],
@@ -120,7 +120,7 @@ index c7235f9..db93c6f 100644
                child: Padding(
 diff --git a/crates/usque-core/src/chain_exit/mod.rs b/crates/usque-core/src/chain_exit/mod.rs
 index 752dcf3..f910649 100644
---- aa/crates/usque-core/src/chain_exit/mod.rs
+--- a/crates/usque-core/src/chain_exit/mod.rs
 +++ b/crates/usque-core/src/chain_exit/mod.rs
 @@ -604,3 +604,22 @@ pub fn prepare_selection(
      }
@@ -147,7 +147,7 @@ index 752dcf3..f910649 100644
 +}
 diff --git a/crates/usque-core/src/config/mod.rs b/crates/usque-core/src/config/mod.rs
 index f27d7ec..e760c9b 100644
---- aa/crates/usque-core/src/config/mod.rs
+--- a/crates/usque-core/src/config/mod.rs
 +++ b/crates/usque-core/src/config/mod.rs
 @@ -700,6 +700,10 @@ pub struct Profile {
      pub vpn_gate: crate::vpngate::VpnGateSettings,
@@ -193,7 +193,7 @@ index f27d7ec..e760c9b 100644
          }
 diff --git a/crates/usque-core/src/config/network.rs b/crates/usque-core/src/config/network.rs
 index 07714f1..45a7008 100644
---- aa/crates/usque-core/src/config/network.rs
+--- a/crates/usque-core/src/config/network.rs
 +++ b/crates/usque-core/src/config/network.rs
 @@ -87,6 +87,8 @@ pub struct SharedNetworkSettings {
      #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,7 +222,7 @@ index 07714f1..45a7008 100644
          profile.canonicalize_mode();
 diff --git a/crates/usque-core/src/network_settings.rs b/crates/usque-core/src/network_settings.rs
 index bdaf0fd..29808e4 100644
---- aa/crates/usque-core/src/network_settings.rs
+--- a/crates/usque-core/src/network_settings.rs
 +++ b/crates/usque-core/src/network_settings.rs
 @@ -49,6 +49,7 @@ macro_rules! network_fields {
              "direct_dns" => direct_dns,
@@ -234,7 +234,7 @@ index bdaf0fd..29808e4 100644
              "proxy.http_listeners" => proxy.http_listeners,
 diff --git a/crates/usque-core/src/scenarios.rs b/crates/usque-core/src/scenarios.rs
 index 5044203..87acc50 100644
---- aa/crates/usque-core/src/scenarios.rs
+--- a/crates/usque-core/src/scenarios.rs
 +++ b/crates/usque-core/src/scenarios.rs
 @@ -774,6 +774,7 @@ pub fn managed_changed_fields(
          "ip_policy",
@@ -246,7 +246,7 @@ index 5044203..87acc50 100644
      let mut changed = config
 diff --git a/crates/usque-engine/examples/chain_speedtest_probe.rs b/crates/usque-engine/examples/chain_speedtest_probe.rs
 index 8787a8f..9a7bc39 100644
---- aa/crates/usque-engine/examples/chain_speedtest_probe.rs
+--- a/crates/usque-engine/examples/chain_speedtest_probe.rs
 +++ b/crates/usque-engine/examples/chain_speedtest_probe.rs
 @@ -329,6 +329,7 @@ mod windows_probe {
                  cancellation: cancel.clone(),
@@ -258,7 +258,7 @@ index 8787a8f..9a7bc39 100644
          .await?;
 diff --git a/crates/usque-engine/src/chain_dns_live_tests.rs b/crates/usque-engine/src/chain_dns_live_tests.rs
 index 1ab31db..0abb3a6 100644
---- aa/crates/usque-engine/src/chain_dns_live_tests.rs
+--- a/crates/usque-engine/src/chain_dns_live_tests.rs
 +++ b/crates/usque-engine/src/chain_dns_live_tests.rs
 @@ -336,6 +336,7 @@ async fn live_wireguard_dns_through_loopback_socks_without_tun() {
              cancellation: cancel.clone(),
@@ -270,7 +270,7 @@ index 1ab31db..0abb3a6 100644
      .await;
 diff --git a/crates/usque-engine/src/lib.rs b/crates/usque-engine/src/lib.rs
 index 867ed9e..9d25d4f 100644
---- aa/crates/usque-engine/src/lib.rs
+--- a/crates/usque-engine/src/lib.rs
 +++ b/crates/usque-engine/src/lib.rs
 @@ -3144,6 +3144,7 @@ impl ControlService {
          let ads_rule_revision = geo_policy.ads_revision().unwrap_or_default().to_owned();
@@ -322,7 +322,7 @@ index 867ed9e..9d25d4f 100644
          name: source.name,
 diff --git a/crates/usque-engine/src/protected_chain.rs b/crates/usque-engine/src/protected_chain.rs
 index 376958d..576155a 100644
---- aa/crates/usque-engine/src/protected_chain.rs
+--- a/crates/usque-engine/src/protected_chain.rs
 +++ b/crates/usque-engine/src/protected_chain.rs
 @@ -262,6 +262,7 @@ impl ControlService {
              status: Some(self.gate_status.clone()),
@@ -334,7 +334,7 @@ index 376958d..576155a 100644
              ),
 diff --git a/crates/usque-engine/src/vpngate.rs b/crates/usque-engine/src/vpngate.rs
 index a8c6ea1..9cee18a 100644
---- aa/crates/usque-engine/src/vpngate.rs
+--- a/crates/usque-engine/src/vpngate.rs
 +++ b/crates/usque-engine/src/vpngate.rs
 @@ -907,6 +907,25 @@ impl ControlService {
          Ok(self.prepare_gate_node(profile)?.map(Into::into))
@@ -364,7 +364,7 @@ index a8c6ea1..9cee18a 100644
          &self,
 diff --git a/crates/usque-engine/src/vpngate_connection_tests.rs b/crates/usque-engine/src/vpngate_connection_tests.rs
 index a9a0748..325f5b1 100644
---- aa/crates/usque-engine/src/vpngate_connection_tests.rs
+--- a/crates/usque-engine/src/vpngate_connection_tests.rs
 +++ b/crates/usque-engine/src/vpngate_connection_tests.rs
 @@ -814,6 +814,7 @@ async fn live_saved_vpngate_handshake_without_tun() {
              cancellation,
@@ -376,7 +376,7 @@ index a9a0748..325f5b1 100644
      .await
 diff --git a/crates/usque-transport/src/data_plane.rs b/crates/usque-transport/src/data_plane.rs
 index 41cffcc..5e1dcb0 100644
---- aa/crates/usque-transport/src/data_plane.rs
+--- a/crates/usque-transport/src/data_plane.rs
 +++ b/crates/usque-transport/src/data_plane.rs
 @@ -36,6 +36,9 @@ pub struct DataPlaneRuntime {
      pending_frontends: Option<Profile>,
@@ -805,7 +805,7 @@ index 41cffcc..5e1dcb0 100644
  }
 diff --git a/crates/usque-transport/src/exit_region/direct.rs b/crates/usque-transport/src/exit_region/direct.rs
 index dd79cc2..764f7b5 100644
---- aa/crates/usque-transport/src/exit_region/direct.rs
+--- a/crates/usque-transport/src/exit_region/direct.rs
 +++ b/crates/usque-transport/src/exit_region/direct.rs
 @@ -303,6 +303,10 @@ impl Access {
          remote: SocketAddr,
@@ -874,7 +874,7 @@ index dd79cc2..764f7b5 100644
 +}
 diff --git a/crates/usque-transport/src/internal_network.rs b/crates/usque-transport/src/internal_network.rs
 index 5f0d242..4f2135d 100644
---- aa/crates/usque-transport/src/internal_network.rs
+--- a/crates/usque-transport/src/internal_network.rs
 +++ b/crates/usque-transport/src/internal_network.rs
 @@ -51,6 +51,7 @@ pub struct InternalNetwork {
      cancellation: CancellationToken,
@@ -995,7 +995,7 @@ index 5f0d242..4f2135d 100644
  }
 diff --git a/crates/usque-transport/src/netstack.rs b/crates/usque-transport/src/netstack.rs
 index 085496d..d51ad9b 100644
---- aa/crates/usque-transport/src/netstack.rs
+--- a/crates/usque-transport/src/netstack.rs
 +++ b/crates/usque-transport/src/netstack.rs
 @@ -751,6 +751,18 @@ impl ManagedTunnelSender {
  }
