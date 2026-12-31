@@ -129,10 +129,18 @@ index 7e8fa76..3495639 100644
                          title: strings.get('proxy_exit_group'),
                          children: [
 diff --git a/crates/usque-core/src/chain_exit/mod.rs b/crates/usque-core/src/chain_exit/mod.rs
-index 752dcf3..f910649 100644
+index 752dcf3..fd1abb1 100644
 --- a/crates/usque-core/src/chain_exit/mod.rs
 +++ b/crates/usque-core/src/chain_exit/mod.rs
-@@ -604,3 +604,22 @@ pub fn prepare_selection(
+@@ -142,7 +142,6 @@ impl Endpoint {
+         let host = host.trim_start_matches('[').trim_end_matches(']');
+         let valid = if let Ok(ip) = host.parse::<IpAddr>() {
+             !ip.is_unspecified()
+-                && !ip.is_loopback()
+                 && !ip.is_multicast()
+                 && match ip {
+                     IpAddr::V4(ip) => !ip.is_link_local() && ip.octets() != [255; 4],
+@@ -604,3 +603,22 @@ pub fn prepare_selection(
      }
      Ok(Some((server, prepared)))
  }
