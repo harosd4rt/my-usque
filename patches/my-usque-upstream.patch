@@ -66,7 +66,7 @@ index de48ce5..85f402b 100644
    'congestion_control': p.congestionControl,
    'private_network': p.privateNetwork,
 diff --git a/apps/usque_gui/lib/screens/proxy_screen.dart b/apps/usque_gui/lib/screens/proxy_screen.dart
-index 7e8fa76..3495639 100644
+index 7e8fa76..8f3b019 100644
 --- a/apps/usque_gui/lib/screens/proxy_screen.dart
 +++ b/apps/usque_gui/lib/screens/proxy_screen.dart
 @@ -17,6 +17,7 @@ import '../widgets/local_proxy_outputs.dart';
@@ -77,31 +77,47 @@ index 7e8fa76..3495639 100644
  import 'exit_region_screen.dart';
  
  ({String key, bool username})? proxyAuthError(
-@@ -63,6 +64,7 @@ class _ProxyScreenState extends State<ProxyScreen> {
+@@ -63,6 +64,9 @@ class _ProxyScreenState extends State<ProxyScreen> {
    bool _saved = false;
    bool _loading = false;
    bool _validationAttempted = false;
 +  List<ChainProfileSummary> _upstreamProfiles = const [];
++  final _upName=TextEditingController(),_upHost=TextEditingController(text:'127.0.0.1'),_upPort=TextEditingController(text:'10809');
++  ChainSource _upType=ChainSource.socks5Proxy; String? _upError;
    String? _saveError;
    String? _validationError;
  
-@@ -77,6 +79,15 @@ class _ProxyScreenState extends State<ProxyScreen> {
+@@ -77,8 +81,29 @@ class _ProxyScreenState extends State<ProxyScreen> {
    void initState() {
      super.initState();
      _load(widget.controller.activeProfile.proxy);
 +    _loadUpstreamProfiles();
-+  }
-+
+   }
+ 
 +  Future<void> _loadUpstreamProfiles() async {
 +    try {
 +      final result = await widget.controller.chainProfile({'action': 'list'});
 +      if (!mounted) return;
 +      setState(() => _upstreamProfiles = result.profiles.where((p) => p.source.isProxy).toList());
 +    } catch (_) {}
-   }
- 
++  }
++
++  Future<void> _addUpstream() async {
++    final port=int.tryParse(_upPort.text.trim());
++    if(_upHost.text.trim().isEmpty||port==null||port<1||port>65535){setState(()=>_upError='Enter a valid server address and port.');return;}
++    try{
++      final result=await widget.controller.chainProfile({'action':'import','source':_upType.wire,'name':_upName.text.trim().isEmpty?_upHost.text.trim():_upName.text.trim(),'proxy':{'host':_upHost.text.trim(),'port':port,'auth_mode':'none','dns_transport':'auto','dns_servers':<String>[]},'username':'','password':''});
++      if(result.error!=null){setState(()=>_upError=result.error.toString());return;}
++      await _loadUpstreamProfiles();
++      final saved=result.preview;
++      if(saved!=null){final profile=widget.controller.activeProfile;await widget.controller.saveNetwork(profile.copyWith(upstreamProxy:ChainExitSettings(enabled:true,source:saved.source,profileId:saved.id,revision:saved.revision)),changedFields:const ['upstream_proxy']);}
++      if(mounted)setState(()=>_upError=null);
++    }catch(e){if(mounted)setState(()=>_upError=e.toString());}
++  }
    @override
-@@ -324,6 +335,26 @@ class _ProxyScreenState extends State<ProxyScreen> {
+   void didUpdateWidget(covariant ProxyScreen oldWidget) {
+     super.didUpdateWidget(oldWidget);
+@@ -324,6 +349,36 @@ class _ProxyScreenState extends State<ProxyScreen> {
                    PanelStack(
                      spacing: 32,
                      children: [
@@ -110,8 +126,18 @@ index 7e8fa76..3495639 100644
 +                        children: [
 +                          const Padding(
 +                            padding: EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-+                            child: Text('Global: when enabled, WARP is bypassed and Proton VPN / VPN Gate connect through this proxy. SOCKS5 supports UDP; HTTP is TCP-only. Add the proxy first in Chain proxy > Add proxy.'),
++                            child: Text('Global: when enabled, WARP is bypassed and Proton VPN / VPN Gate connect through this proxy. SOCKS5 supports UDP; HTTP is TCP-only. Enter it here; then choose Proton VPN / VPN Gate in Chain proxy.'),
 +                          ),
++                          Padding(padding:const EdgeInsets.symmetric(horizontal:16,vertical:8),child:Column(crossAxisAlignment:CrossAxisAlignment.stretch,children:[
++                            SegmentedButton<ChainSource>(segments:const [ButtonSegment(value:ChainSource.socks5Proxy,label:Text('SOCKS5')),ButtonSegment(value:ChainSource.httpProxy,label:Text('HTTP'))],selected:{_upType},onSelectionChanged:(v)=>setState(()=>_upType=v.first)),
++                            const SizedBox(height:8),
++                            TextField(controller:_upName,decoration:const InputDecoration(labelText:'Name')),
++                            TextField(controller:_upHost,decoration:const InputDecoration(labelText:'Server'),textDirection:TextDirection.ltr),
++                            TextField(controller:_upPort,decoration:const InputDecoration(labelText:'Port'),keyboardType:TextInputType.number,textDirection:TextDirection.ltr),
++                            if(_upError!=null)Text(_upError!,style:TextStyle(color:Theme.of(context).colorScheme.error)),
++                            const SizedBox(height:8),
++                            FilledButton(onPressed:_addUpstream,child:const Text('Add and enable upstream proxy')),
++                          ])),
 +                          for (final upstream in _upstreamProfiles)
 +                            SwitchListTile(
 +                              title: Text(upstream.name),
@@ -128,6 +154,60 @@ index 7e8fa76..3495639 100644
                        ContentGroup(
                          title: strings.get('proxy_exit_group'),
                          children: [
+diff --git a/apps/usque_gui/lib/services/control_codec.dart b/apps/usque_gui/lib/services/control_codec.dart
+index c1ba219..2e4f36c 100644
+--- a/apps/usque_gui/lib/services/control_codec.dart
++++ b/apps/usque_gui/lib/services/control_codec.dart
+@@ -169,6 +169,9 @@ class ControlCodec {
+     if (profile.chainExit case final chain?) {
+       writer.message(22, _encodeChain(chain));
+     }
++    if (profile.upstreamProxy case final upstream?) {
++      writer.message(32, _encodeChain(upstream));
++    }
+     if (profile.exitRegion case final region?) {
+       final payload = ControlPayloadWriter()
+         ..boolean(1, region.enabled)
+@@ -1215,6 +1218,7 @@ ProfileCatalog _decodeProfileCatalog(_ProtoReader reader) {
+ UsqueProfile _decodeProfile(_ProtoReader reader) {
+   var vpnGate = const VpnGateSettings();
+   ChainExitSettings? chainExit;
++  ChainExitSettings? upstreamProxy;
+   ExitRegionSettings? exitRegion;
+   final defaults = UsqueProfile.defaultProfile();
+   var id = defaults.id;
+@@ -1398,6 +1402,10 @@ UsqueProfile _decodeProfile(_ProtoReader reader) {
+         chainExit = ChainExitSettings.fromMap(
+           _decodeVpnGate(reader.message(field), 'chain_settings'),
+         );
++      case 32:
++        upstreamProxy = ChainExitSettings.fromMap(
++          _decodeVpnGate(reader.message(field), 'chain_settings'),
++        );
+       case 20:
+         vpnGate = VpnGateSettings.fromMap(
+           _decodeVpnGate(reader.message(field), 'settings'),
+@@ -1425,6 +1433,7 @@ UsqueProfile _decodeProfile(_ProtoReader reader) {
+     dataPlane: dataPlane,
+     vpnGate: vpnGate,
+     chainExit: chainExit,
++    upstreamProxy: upstreamProxy,
+     exitRegion: exitRegion,
+     disableQuic: disableQuic,
+     warpIpv4Only: warpIpv4Only,
+diff --git a/apps/usque_gui/lib/widgets/chain_source_picker.dart b/apps/usque_gui/lib/widgets/chain_source_picker.dart
+index 1701dae..88e447f 100644
+--- a/apps/usque_gui/lib/widgets/chain_source_picker.dart
++++ b/apps/usque_gui/lib/widgets/chain_source_picker.dart
+@@ -51,8 +51,6 @@ class ChainSourcePicker extends StatelessWidget {
+       [
+         ChainSource.openvpnCustom,
+         ChainSource.wireguardCustom,
+-        ChainSource.httpProxy,
+-        ChainSource.socks5Proxy,
+       ],
+     ),
+     (
 diff --git a/crates/usque-core/src/chain_exit/mod.rs b/crates/usque-core/src/chain_exit/mod.rs
 index 752dcf3..fd1abb1 100644
 --- a/crates/usque-core/src/chain_exit/mod.rs
@@ -287,7 +367,7 @@ index 1ab31db..0abb3a6 100644
      )
      .await;
 diff --git a/crates/usque-engine/src/lib.rs b/crates/usque-engine/src/lib.rs
-index 867ed9e..9d25d4f 100644
+index 867ed9e..d5693a9 100644
 --- a/crates/usque-engine/src/lib.rs
 +++ b/crates/usque-engine/src/lib.rs
 @@ -3144,6 +3144,7 @@ impl ControlService {
@@ -334,10 +414,18 @@ index 867ed9e..9d25d4f 100644
              .chain_exit
              .map(chain_exit::settings_from_proto)
              .transpose()?,
-+        upstream_proxy: None,
++        upstream_proxy: source.upstream_proxy.map(chain_exit::settings_from_proto).transpose()?,
          id: parse_profile_id(&source.id)?,
          data_plane: data_plane::from_proto(source.data_plane)?,
          name: source.name,
+@@ -7135,6 +7141,7 @@ pub(crate) fn profile_to_proto(profile: &Profile) -> v1::Profile {
+             .chain_exit
+             .as_ref()
+             .map(chain_exit::settings_to_proto),
++        upstream_proxy: profile.upstream_proxy.as_ref().map(chain_exit::settings_to_proto),
+         vpn_gate: Some(vpngate::settings_to_proto(&profile.vpn_gate)),
+         data_plane: data_plane::to_proto(profile.data_plane),
+         congestion_control: congestion::to_proto(profile.congestion_control),
 diff --git a/crates/usque-engine/src/protected_chain.rs b/crates/usque-engine/src/protected_chain.rs
 index 376958d..576155a 100644
 --- a/crates/usque-engine/src/protected_chain.rs
@@ -1034,3 +1122,15 @@ index 085496d..d51ad9b 100644
      pub(crate) fn join_on_shutdown(&self) -> bool {
          self.telemetry.join_on_shutdown
      }
+diff --git a/proto/usque/v1/control.proto b/proto/usque/v1/control.proto
+index 33691b9..f5f0153 100644
+--- a/proto/usque/v1/control.proto
++++ b/proto/usque/v1/control.proto
+@@ -250,6 +250,7 @@ message Profile {
+   ExitRegionSettings exit_region = 30;
+   // WARP exit only. False preserves dual-stack behavior.
+   bool warp_ipv4_only = 31;
++  ChainExitSettings upstream_proxy = 32;
+ }
+ 
+ // Smart sets a target country and omits both helpers. Manual sets exactly
